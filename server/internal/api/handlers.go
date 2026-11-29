@@ -74,6 +74,55 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+type ragProgressStream struct {
+	w       http.ResponseWriter
+	status  int
+	started bool
+}
+
+func newRAGProgressStream(w http.ResponseWriter, r *http.Request, status int) *ragProgressStream {
+	if !strings.Contains(r.Header.Get("Accept"), "application/x-ndjson") {
+		return nil
+	}
+	return &ragProgressStream{w: w, status: status}
+}
+
+func (s *ragProgressStream) write(event map[string]any) bool {
+	if s == nil {
+		return false
+	}
+	if !s.started {
+		s.w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		s.w.Header().Set("Cache-Control", "no-cache")
+		s.w.Header().Set("X-Accel-Buffering", "no")
+		s.w.WriteHeader(s.status)
+		s.started = true
+	}
+	if err := json.NewEncoder(s.w).Encode(event); err != nil {
+		return false
+	}
+	if flusher, ok := s.w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	return true
+}
+
+func (s *ragProgressStream) progress(progress rag.Progress) {
+	s.write(map[string]any{
+		"type":       "progress",
+		"phase":      progress.Phase,
+		"percentage": progress.Percentage,
+	})
+}
+
+func (s *ragProgressStream) result(result map[string]any) bool {
+	if s == nil || !s.started {
+		return false
+	}
+	result["type"] = "result"
+	return s.write(result)
+}
+
 func decodeStrictJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
@@ -213,7 +262,12 @@ func (s *Server) HandleUploadDocument(w http.ResponseWriter, r *http.Request) {
 	actor, _ := auth.UserFromContext(r.Context())
 	emb, _ := s.activeEmbedder(r.Context())
 
-	doc, err := s.ragSvc.Ingest(r.Context(), title, header.Filename, data, actor.ID, emb)
+	progressStream := newRAGProgressStream(w, r, http.StatusCreated)
+	var progress rag.ProgressFunc
+	if progressStream != nil {
+		progress = progressStream.progress
+	}
+	doc, err := s.ragSvc.IngestWithProgress(r.Context(), title, header.Filename, data, actor.ID, emb, progress)
 	if err != nil {
 		if errors.Is(err, rag.ErrPayloadTooLarge) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": err.Error()})
@@ -224,25 +278,37 @@ func (s *Server) HandleUploadDocument(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Document persisted as failed
-		writeJSON(w, http.StatusCreated, map[string]any{"document": doc, "warning": "document stored with failed status"})
+		result := map[string]any{"document": doc, "warning": "document stored with failed status"}
+		if !progressStream.result(result) {
+			writeJSON(w, http.StatusCreated, result)
+		}
 		return
 	}
 	s.audit(r.Context(), r, "admin.rag.upload", "document", doc.ID, "success", map[string]any{"filename": doc.Filename, "chunks": doc.ChunkCount})
 	if syncErr := s.syncHostedDocumentsIfActive(r.Context()); syncErr != nil {
 		updated, getErr := s.ragSvc.GetDocument(r.Context(), doc.ID)
 		if getErr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{
+			result := map[string]any{
 				"error": "Document is ready locally, but hosted sync failed and its status could not be loaded.",
-			})
+			}
+			if !progressStream.result(result) {
+				writeJSON(w, http.StatusInternalServerError, result)
+			}
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{
+		result := map[string]any{
 			"document": updated,
 			"warning":  "Document is ready locally, but hosted synchronization failed: " + syncErr.Error(),
-		})
+		}
+		if !progressStream.result(result) {
+			writeJSON(w, http.StatusCreated, result)
+		}
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"document": doc})
+	result := map[string]any{"document": doc}
+	if !progressStream.result(result) {
+		writeJSON(w, http.StatusCreated, result)
+	}
 }
 
 func (s *Server) HandleReplaceFailedPDF(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +335,14 @@ func (s *Server) HandleReplaceFailedPDF(w http.ResponseWriter, r *http.Request) 
 	}
 
 	embedder, _ := s.activeEmbedder(r.Context())
-	doc, err := s.ragSvc.ReplaceFailedPDF(r.Context(), r.PathValue("id"), header.Filename, data, embedder)
+	progressStream := newRAGProgressStream(w, r, http.StatusOK)
+	var progress rag.ProgressFunc
+	if progressStream != nil {
+		progress = progressStream.progress
+	}
+	doc, err := s.ragSvc.ReplaceFailedPDFWithProgress(
+		r.Context(), r.PathValue("id"), header.Filename, data, embedder, progress,
+	)
 	if errors.Is(err, rag.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "document not found"})
 		return
@@ -288,14 +361,20 @@ func (s *Server) HandleReplaceFailedPDF(w http.ResponseWriter, r *http.Request) 
 	}
 	if err != nil {
 		if doc == nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to process replacement PDF"})
+			result := map[string]any{"error": "failed to process replacement PDF"}
+			if !progressStream.result(result) {
+				writeJSON(w, http.StatusInternalServerError, result)
+			}
 			return
 		}
 		s.audit(r.Context(), r, "admin.rag.replace", "document", doc.ID, "failed", map[string]any{"status": doc.Status})
-		writeJSON(w, http.StatusOK, map[string]any{
+		result := map[string]any{
 			"document": doc,
 			"warning":  "Replacement was not indexed: " + doc.ErrorMessage,
-		})
+		}
+		if !progressStream.result(result) {
+			writeJSON(w, http.StatusOK, result)
+		}
 		return
 	}
 
@@ -303,19 +382,28 @@ func (s *Server) HandleReplaceFailedPDF(w http.ResponseWriter, r *http.Request) 
 	if syncErr := s.syncHostedDocumentsIfActive(r.Context()); syncErr != nil {
 		updated, getErr := s.ragSvc.GetDocument(r.Context(), doc.ID)
 		if getErr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{
+			result := map[string]any{
 				"error": "Document is ready locally, but hosted sync failed and its status could not be loaded.",
-			})
+			}
+			if !progressStream.result(result) {
+				writeJSON(w, http.StatusInternalServerError, result)
+			}
 			return
 		}
 		doc = updated
-		writeJSON(w, http.StatusOK, map[string]any{
+		result := map[string]any{
 			"document": doc,
 			"warning":  "Replacement is ready locally, but hosted synchronization failed: " + syncErr.Error(),
-		})
+		}
+		if !progressStream.result(result) {
+			writeJSON(w, http.StatusOK, result)
+		}
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"document": doc})
+	result := map[string]any{"document": doc}
+	if !progressStream.result(result) {
+		writeJSON(w, http.StatusOK, result)
+	}
 }
 
 func (s *Server) HandleReindexDocument(w http.ResponseWriter, r *http.Request) {

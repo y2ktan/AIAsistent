@@ -22,6 +22,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { apiFetch, fetchSession, AuthUser } from "@/lib/api-client";
+import { uploadRAGDocument, type RAGUploadProgress } from "@/lib/rag-upload";
 import { HostedMCPControls, type HostedMCPMode } from "@/components/HostedMCPControls";
 import {
   addLanguage,
@@ -95,6 +96,49 @@ function parseWakeAliasesInput(raw: string): string[] {
     .filter(Boolean);
 }
 
+function RAGProgressDisplay({ progress }: { progress: RAGTransferProgress }) {
+  const phaseLabel = progress.phase
+    ? progress.phase.charAt(0).toUpperCase() + progress.phase.slice(1)
+    : "";
+  return (
+    <div aria-live="polite" className="mt-2 w-full max-w-sm text-left text-xs text-slate-300">
+      <p className="truncate font-medium text-white">{progress.filename}</p>
+      <p className="mt-1">
+        Upload {progress.uploadPercentage}%
+        {progress.phase && ` · Processing ${phaseLabel} ${progress.processingPercentage ?? 0}%`}
+      </p>
+      <div
+        role="progressbar"
+        aria-label={`${progress.filename} upload progress`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={progress.uploadPercentage}
+        className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-700"
+      >
+        <div
+          className="h-full rounded-full bg-cyan-400 transition-[width]"
+          style={{ width: `${progress.uploadPercentage}%` }}
+        />
+      </div>
+      {progress.phase && (
+        <div
+          role="progressbar"
+          aria-label={`${progress.filename} processing progress`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={progress.processingPercentage ?? 0}
+          className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-700"
+        >
+          <div
+            className="h-full rounded-full bg-emerald-400 transition-[width]"
+            style={{ width: `${progress.processingPercentage ?? 0}%` }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface TTSVoiceDiscovery {
   voices: string[];
   voiceOptions?: VoiceOption[];
@@ -120,6 +164,11 @@ interface MCPServer {
   hostedMode?: HostedMCPMode;
   hostedSyncStatus?: string;
   hostedSyncError?: string;
+}
+
+interface RAGTransferProgress extends RAGUploadProgress {
+  filename: string;
+  uploadPercentage: number;
 }
 
 interface AuditLog {
@@ -148,7 +197,11 @@ export default function AdminPage() {
   // RAG state
   const [docs, setDocs] = useState<DocRecord[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<RAGTransferProgress | null>(null);
   const [replacingDocId, setReplacingDocId] = useState<string | null>(null);
+  const [replacementProgress, setReplacementProgress] = useState<
+    (RAGTransferProgress & { docId: string }) | null
+  >(null);
   const [syncingDocId, setSyncingDocId] = useState<string | null>(null);
   const [syncingHosted, setSyncingHosted] = useState(false);
   const [savedHostedPolicy, setSavedHostedPolicy] = useState({ rag: true, skills: true });
@@ -411,7 +464,14 @@ export default function AdminPage() {
         const fd = new FormData();
         fd.append("file", file);
         fd.append("title", file.name);
-        const result = await apiFetch<{ warning?: string }>("/api/v1/admin/documents", { method: "POST", body: fd });
+        setUploadProgress({ filename: file.name, uploadPercentage: 0 });
+        const result = await uploadRAGDocument<{ warning?: string }>(
+          "/api/v1/admin/documents",
+          fd,
+          (progress) => setUploadProgress((current) =>
+            current?.filename === file.name ? { ...current, ...progress } : current
+          ),
+        );
         if (result.warning) hostedWarning = result.warning;
       }
       setNotice(hostedWarning
@@ -422,18 +482,23 @@ export default function AdminPage() {
       setNotice({ type: "err", text: err instanceof Error ? err.message : "Upload failed" });
     } finally {
       setUploading(false);
+      setUploadProgress(null);
     }
   }
 
   async function replaceFailedDocument(docId: string, file: File) {
     setReplacingDocId(docId);
+    setReplacementProgress({ docId, filename: file.name, uploadPercentage: 0 });
     setNotice(null);
     try {
       const formData = new FormData();
       formData.append("file", file);
-      const result = await apiFetch<{ document: DocRecord; warning?: string }>(
+      const result = await uploadRAGDocument<{ document: DocRecord; warning?: string }>(
         `/api/v1/admin/documents/${docId}/replace`,
-        { method: "POST", body: formData },
+        formData,
+        (progress) => setReplacementProgress((current) =>
+          current?.docId === docId ? { ...current, ...progress } : current
+        ),
       );
       setDocs((current) => current.map((doc) => doc.id === docId ? result.document : doc));
       setNotice(result.warning
@@ -443,6 +508,7 @@ export default function AdminPage() {
       setNotice({ type: "err", text: err instanceof Error ? err.message : "PDF replacement failed" });
     } finally {
       await loadAll();
+      setReplacementProgress(null);
       setReplacingDocId(null);
     }
   }
@@ -1037,6 +1103,7 @@ export default function AdminPage() {
                 className="hidden"
               />
             </label>
+            {uploading && uploadProgress && <RAGProgressDisplay progress={uploadProgress} />}
 
             <div className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/40">
               <table className="w-full text-left text-sm">
@@ -1106,24 +1173,29 @@ export default function AdminPage() {
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-2">
                           {d.status === "failed" && d.filename.toLowerCase().endsWith(".pdf") && (
-                            <label className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 ${replacingDocId ? "pointer-events-none opacity-50" : ""}`}>
-                              {replacingDocId === d.id
-                                ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                : <Upload className="h-3.5 w-3.5" />}
-                              {replacingDocId === d.id ? "Processing..." : "Replace PDF"}
-                              <input
-                                type="file"
-                                accept=".pdf,application/pdf"
-                                aria-label={`Replace failed PDF ${d.title}`}
-                                disabled={replacingDocId !== null}
-                                onChange={(event) => {
-                                  const file = event.target.files?.[0];
-                                  if (file) void replaceFailedDocument(d.id, file);
-                                  event.currentTarget.value = "";
-                                }}
-                                className="hidden"
-                              />
-                            </label>
+                            <div className="flex flex-col items-end">
+                              <label className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 ${replacingDocId ? "pointer-events-none opacity-50" : ""}`}>
+                                {replacingDocId === d.id
+                                  ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  : <Upload className="h-3.5 w-3.5" />}
+                                {replacingDocId === d.id ? "Processing..." : "Replace PDF"}
+                                <input
+                                  type="file"
+                                  accept=".pdf,application/pdf"
+                                  aria-label={`Replace failed PDF ${d.title}`}
+                                  disabled={replacingDocId !== null}
+                                  onChange={(event) => {
+                                    const file = event.target.files?.[0];
+                                    if (file) void replaceFailedDocument(d.id, file);
+                                    event.currentTarget.value = "";
+                                  }}
+                                  className="hidden"
+                                />
+                              </label>
+                              {replacementProgress?.docId === d.id && (
+                                <RAGProgressDisplay progress={replacementProgress} />
+                              )}
+                            </div>
                           )}
                           {cfg.mode === "elevenlabs_agent" && d.status === "ready" && (
                             <div className="flex flex-col items-end gap-1">

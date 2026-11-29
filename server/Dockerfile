@@ -1,16 +1,17 @@
 FROM golang:1.25-bookworm AS builder
 
 WORKDIR /src
+ENV GOPROXY=https://proxy.golang.org|direct
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY go.mod ./
-RUN go mod download || true
+RUN go mod download
 
 COPY . .
-RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/aegis-server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/aegis-server ./cmd/server
 
 FROM debian:bookworm-slim AS runner
 

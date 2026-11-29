@@ -17,6 +17,13 @@ type Service struct {
 	maxBytes int64
 }
 
+type Progress struct {
+	Phase      string `json:"phase"`
+	Percentage int    `json:"percentage"`
+}
+
+type ProgressFunc func(Progress)
+
 func NewService(store Store, maxBytes int64) *Service {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxUploadBytes
@@ -25,6 +32,17 @@ func NewService(store Store, maxBytes int64) *Service {
 }
 
 func (s *Service) Ingest(ctx context.Context, title, filename string, data []byte, uploadedBy string, embedder Embedder) (*Document, error) {
+	return s.IngestWithProgress(ctx, title, filename, data, uploadedBy, embedder, nil)
+}
+
+func (s *Service) IngestWithProgress(
+	ctx context.Context,
+	title, filename string,
+	data []byte,
+	uploadedBy string,
+	embedder Embedder,
+	progress ProgressFunc,
+) (*Document, error) {
 	docType, mimeType, err := ValidateUpload(filename, data, s.maxBytes)
 	if err != nil {
 		return nil, err
@@ -48,10 +66,15 @@ func (s *Service) Ingest(ctx context.Context, title, filename string, data []byt
 		return nil, err
 	}
 
-	if err := s.indexDocumentData(ctx, doc, docType, data, embedder); err != nil {
+	if err := s.indexDocumentData(ctx, doc, docType, data, embedder, progress); err != nil {
 		return doc, err
 	}
-	return s.store.GetDocument(ctx, doc.ID)
+	updated, err := s.store.GetDocument(ctx, doc.ID)
+	if err != nil {
+		return nil, err
+	}
+	reportProgress(progress, "indexing", 100)
+	return updated, nil
 }
 
 func (s *Service) ReplaceFailedPDF(
@@ -59,6 +82,16 @@ func (s *Service) ReplaceFailedPDF(
 	docID, filename string,
 	data []byte,
 	embedder Embedder,
+) (*Document, error) {
+	return s.ReplaceFailedPDFWithProgress(ctx, docID, filename, data, embedder, nil)
+}
+
+func (s *Service) ReplaceFailedPDFWithProgress(
+	ctx context.Context,
+	docID, filename string,
+	data []byte,
+	embedder Embedder,
+	progress ProgressFunc,
 ) (*Document, error) {
 	docType, mimeType, err := ValidateUpload(filename, data, s.maxBytes)
 	if err != nil {
@@ -75,14 +108,18 @@ func (s *Service) ReplaceFailedPDF(
 		return nil, ErrDocumentNotFailed
 	}
 
+	reportProgress(progress, "extracting", 0)
 	text, err := ExtractText(docType, data)
 	if err != nil {
 		return s.failDocumentReplacement(ctx, doc, err)
 	}
+	reportProgress(progress, "extracting", 25)
+	reportProgress(progress, "chunking", 25)
 	chunks := ChunkText(text, 2400, 360)
 	if len(chunks) == 0 {
 		return s.failDocumentReplacement(ctx, doc, ErrExtractionFailed)
 	}
+	reportProgress(progress, "chunking", 35)
 	if embedder == nil {
 		return s.failDocumentReplacement(ctx, doc, errors.New("embedding provider not configured"))
 	}
@@ -90,6 +127,7 @@ func (s *Service) ReplaceFailedPDF(
 	for i, chunk := range chunks {
 		chunkTexts[i] = chunk.Content
 	}
+	reportProgress(progress, "embedding", 35)
 	vectors, err := embedder.Embed(ctx, chunkTexts)
 	if err != nil {
 		return s.failDocumentReplacement(ctx, doc, err)
@@ -97,6 +135,7 @@ func (s *Service) ReplaceFailedPDF(
 	if len(vectors) != len(chunks) {
 		return s.failDocumentReplacement(ctx, doc, errors.New("embedding provider returned an invalid vector count"))
 	}
+	reportProgress(progress, "embedding", 90)
 	dbChunks := make([]DocumentChunk, len(chunks))
 	for i, chunk := range chunks {
 		dbChunks[i] = DocumentChunk{
@@ -109,13 +148,19 @@ func (s *Service) ReplaceFailedPDF(
 	}
 
 	sum := sha256.Sum256(data)
+	reportProgress(progress, "indexing", 90)
 	if err := s.store.ReplaceFailedDocument(
 		ctx, docID, filepath.Base(filename), mimeType, int64(len(data)), hex.EncodeToString(sum[:]),
 		dbChunks, text,
 	); err != nil {
 		return nil, err
 	}
-	return s.store.GetDocument(ctx, docID)
+	updated, err := s.store.GetDocument(ctx, docID)
+	if err != nil {
+		return nil, err
+	}
+	reportProgress(progress, "indexing", 100)
+	return updated, nil
 }
 
 func (s *Service) failDocumentReplacement(ctx context.Context, doc *Document, failure error) (*Document, error) {
@@ -178,17 +223,34 @@ func (s *Service) Reindex(ctx context.Context, docID string, embedder Embedder) 
 	return s.reindexWithText(ctx, docID, embedder, texts, doc.ExtractedText)
 }
 
-func (s *Service) indexDocumentData(ctx context.Context, doc *Document, docType DocType, data []byte, embedder Embedder) error {
+func reportProgress(progress ProgressFunc, phase string, percentage int) {
+	if progress != nil {
+		progress(Progress{Phase: phase, Percentage: percentage})
+	}
+}
+
+func (s *Service) indexDocumentData(
+	ctx context.Context,
+	doc *Document,
+	docType DocType,
+	data []byte,
+	embedder Embedder,
+	progress ProgressFunc,
+) error {
+	reportProgress(progress, "extracting", 0)
 	text, err := ExtractText(docType, data)
 	if err != nil {
 		_ = s.store.UpdateDocumentStatus(ctx, doc.ID, "failed", security.RedactString(err.Error()), 0)
 		return err
 	}
+	reportProgress(progress, "extracting", 25)
+	reportProgress(progress, "chunking", 25)
 	chunks := ChunkText(text, 2400, 360)
 	if len(chunks) == 0 {
 		_ = s.store.UpdateDocumentStatus(ctx, doc.ID, "failed", "document contained no extractable text", 0)
 		return ErrExtractionFailed
 	}
+	reportProgress(progress, "chunking", 35)
 
 	if embedder == nil {
 		_ = s.store.UpdateDocumentStatus(ctx, doc.ID, "failed", "embedding provider not configured", 0)
@@ -199,11 +261,18 @@ func (s *Service) indexDocumentData(ctx context.Context, doc *Document, docType 
 	for i, c := range chunks {
 		texts[i] = c.Content
 	}
+	reportProgress(progress, "embedding", 35)
 	vecs, err := embedder.Embed(ctx, texts)
 	if err != nil {
 		_ = s.store.UpdateDocumentStatus(ctx, doc.ID, "failed", security.RedactString(err.Error()), 0)
 		return err
 	}
+	if len(vecs) != len(chunks) {
+		err := errors.New("embedding provider returned an invalid vector count")
+		_ = s.store.UpdateDocumentStatus(ctx, doc.ID, "failed", err.Error(), 0)
+		return err
+	}
+	reportProgress(progress, "embedding", 90)
 
 	dbChunks := make([]DocumentChunk, len(chunks))
 	for i, c := range chunks {
@@ -215,7 +284,12 @@ func (s *Service) indexDocumentData(ctx context.Context, doc *Document, docType 
 			Embedding:  vecs[i],
 		}
 	}
-	return s.store.ReplaceDocumentChunks(ctx, doc.ID, dbChunks, text)
+	reportProgress(progress, "indexing", 90)
+	if err := s.store.ReplaceDocumentChunks(ctx, doc.ID, dbChunks, text); err != nil {
+		return err
+	}
+	reportProgress(progress, "indexing", 99)
+	return nil
 }
 
 func (s *Service) Delete(ctx context.Context, docID string) error {

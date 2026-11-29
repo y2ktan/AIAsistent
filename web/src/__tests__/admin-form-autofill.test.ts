@@ -27,6 +27,7 @@ const mcpMocks = vi.hoisted(() => ({
   hostedSyncError: "",
   documentSyncCalls: [] as string[],
   documentSyncStatus: "synced",
+  upload: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => {
@@ -113,6 +114,10 @@ vi.mock("@/lib/api-client", () => ({
   },
 }));
 
+vi.mock("@/lib/rag-upload", () => ({
+  uploadRAGDocument: (...args: unknown[]) => mcpMocks.upload(...args),
+}));
+
 import AdminPage from "@/app/admin/page";
 
 describe("admin form autofill settings", () => {
@@ -133,6 +138,7 @@ describe("admin form autofill settings", () => {
     mcpMocks.hostedSyncError = "";
     mcpMocks.documentSyncCalls = [];
     mcpMocks.documentSyncStatus = "synced";
+    mcpMocks.upload.mockReset();
   });
 
   afterEach(async () => {
@@ -246,6 +252,97 @@ describe("admin form autofill settings", () => {
     await act(async () => syncButton?.click());
     expect(mcpMocks.documentSyncCalls).toEqual(["doc-2"]);
     expect(container.textContent).toContain(status);
+  });
+
+  it("shows upload and processing progress, then clears it and preserves the error notice on failure", async () => {
+    let reportProgress!: (progress: {
+      uploadPercentage?: number;
+      phase?: string;
+      processingPercentage?: number;
+    }) => void;
+    let failUpload!: (error: Error) => void;
+    mcpMocks.upload.mockImplementation((_path: string, _formData: FormData, onProgress: typeof reportProgress) => {
+      reportProgress = onProgress;
+      return new Promise((_resolve, reject) => {
+        failUpload = reject;
+      });
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((button) => button.textContent?.includes("RAG Knowledge"))
+        ?.click();
+    });
+
+    const file = new File(["policy"], "new-policy.txt", { type: "text/plain" });
+    const input = container.querySelector<HTMLInputElement>('input[type="file"][multiple]');
+    expect(input).not.toBeNull();
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+    await act(async () => input?.dispatchEvent(new Event("change", { bubbles: true })));
+    await act(async () => reportProgress({ uploadPercentage: 42 }));
+    expect(container.textContent).toContain("new-policy.txt");
+    expect(container.textContent).toContain("Upload 42%");
+
+    await act(async () => reportProgress({ phase: "embedding", processingPercentage: 45 }));
+    expect(container.textContent).toContain("Processing Embedding 45%");
+    await act(async () => failUpload(new Error("Upload network error")));
+    expect(container.textContent).toContain("Upload network error");
+    expect(container.textContent).not.toContain("Processing Embedding 45%");
+  });
+
+  it("shows replacement upload and processing progress", async () => {
+    mcpMocks.documents = [{
+      id: "failed-doc",
+      title: "Failed policy",
+      filename: "failed.pdf",
+      status: "failed",
+      chunkCount: 0,
+    }];
+    let reportProgress!: (progress: {
+      uploadPercentage?: number;
+      phase?: string;
+      processingPercentage?: number;
+    }) => void;
+    let finishUpload!: (result: { document: Record<string, unknown> }) => void;
+    mcpMocks.upload.mockImplementation((_path: string, _formData: FormData, onProgress: typeof reportProgress) => {
+      reportProgress = onProgress;
+      return new Promise((resolve) => {
+        finishUpload = resolve;
+      });
+    });
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((button) => button.textContent?.includes("RAG Knowledge"))
+        ?.click();
+    });
+
+    const file = new File(["replacement"], "corrected.pdf", { type: "application/pdf" });
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Replace failed PDF Failed policy"]');
+    expect(input).not.toBeNull();
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+    await act(async () => input?.dispatchEvent(new Event("change", { bubbles: true })));
+    await act(async () => reportProgress({ uploadPercentage: 73 }));
+    await act(async () => reportProgress({ phase: "chunking", processingPercentage: 25 }));
+    expect(container.textContent).toContain("corrected.pdf");
+    expect(container.textContent).toContain("Upload 73%");
+    expect(container.textContent).toContain("Processing Chunking 25%");
+
+    await act(async () => finishUpload({
+      document: { ...mcpMocks.documents[0], filename: "corrected.pdf", status: "ready" },
+    }));
+    expect(container.textContent).not.toContain("Processing Chunking 25%");
+    expect(container.textContent).toContain("Replacement PDF processed and indexed.");
   });
 
   it("renders Audio Focus enabled by default in AI Agent settings", async () => {

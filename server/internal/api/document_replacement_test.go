@@ -54,6 +54,64 @@ func makeDocumentReplacementRequest(t *testing.T, cookie *http.Cookie, docID, fi
 	return request
 }
 
+func makeDocumentUploadRequest(t *testing.T, cookie *http.Cookie, filename string, data []byte) *http.Request {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.WriteField("title", "Progress test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/documents", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.AddCookie(cookie)
+	request.Header.Set("Origin", "https://aegis.local")
+	request.Header.Set("X-CSRF-Token", "fixture-csrf")
+	return request
+}
+
+func assertRAGProgressStream(t *testing.T, response *httptest.ResponseRecorder, wantStatus int) {
+	t.Helper()
+	if response.Code != wantStatus || !strings.HasPrefix(response.Header().Get("Content-Type"), "application/x-ndjson") {
+		t.Fatalf("unexpected progress response: status=%d content-type=%q body=%s",
+			response.Code, response.Header().Get("Content-Type"), response.Body.String())
+	}
+	var events []struct {
+		Type       string        `json:"type"`
+		Phase      string        `json:"phase"`
+		Percentage int           `json:"percentage"`
+		Document   *rag.Document `json:"document"`
+	}
+	for _, line := range strings.Split(strings.TrimSpace(response.Body.String()), "\n") {
+		var event struct {
+			Type       string        `json:"type"`
+			Phase      string        `json:"phase"`
+			Percentage int           `json:"percentage"`
+			Document   *rag.Document `json:"document"`
+		}
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("decode progress event %q: %v", line, err)
+		}
+		events = append(events, event)
+	}
+	if len(events) < 2 || events[0].Type != "progress" ||
+		events[len(events)-1].Type != "result" || events[len(events)-1].Document == nil {
+		t.Fatalf("unexpected progress stream events: %+v", events)
+	}
+	if events[len(events)-2].Percentage != 100 || events[len(events)-2].Phase != "indexing" {
+		t.Fatalf("stream did not report completed indexing before the result: %+v", events)
+	}
+}
+
 func TestReplaceFailedPDFAdminAPI(t *testing.T) {
 	t.Run("replacement is reprocessed", func(t *testing.T) {
 		installAPITextPDFTools(t)
@@ -114,6 +172,48 @@ func TestReplaceFailedPDFAdminAPI(t *testing.T) {
 			t.Fatalf("oversized replacement status=%d body=%s", response.Code, response.Body.String())
 		}
 	})
+}
+
+func TestRAGUploadProgressNegotiation(t *testing.T) {
+	installAPITextPDFTools(t)
+	embeddingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[0.1,0.2,0.3]}]}`))
+	}))
+	defer embeddingServer.Close()
+
+	store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+	store.agentCfg.EmbeddingBaseURL = embeddingServer.URL
+	store.agentCfg.EmbeddingModel = "fixture"
+	store.agentCfg.EmbeddingDim = 3
+
+	upload := makeDocumentUploadRequest(t, cookie, "policy.txt", []byte("A searchable policy document."))
+	upload.Header.Set("Accept", "application/x-ndjson")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, upload)
+	assertRAGProgressStream(t, response, http.StatusCreated)
+
+	failedPDF := &rag.Document{
+		Title: "Failed policy", Filename: "failed.pdf", MimeType: "application/pdf", Status: "failed",
+	}
+	if err := store.ragStore.CreateDocument(context.Background(), failedPDF); err != nil {
+		t.Fatal(err)
+	}
+	replacement := makeDocumentReplacementRequest(
+		t, cookie, failedPDF.ID, "replacement.pdf", []byte("%PDF-1.7\nreplacement"),
+	)
+	replacement.Header.Set("Accept", "application/x-ndjson")
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, replacement)
+	assertRAGProgressStream(t, response, http.StatusOK)
+
+	ordinaryUpload := makeDocumentUploadRequest(t, cookie, "ordinary.txt", []byte("Existing JSON response."))
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, ordinaryUpload)
+	if response.Code != http.StatusCreated || !strings.HasPrefix(response.Header().Get("Content-Type"), "application/json") ||
+		!strings.Contains(response.Body.String(), `"document"`) {
+		t.Fatalf("non-negotiated upload did not retain JSON behavior: status=%d headers=%v body=%s",
+			response.Code, response.Header(), response.Body.String())
+	}
 }
 
 func TestFailedPDFReplacementThenHostedDocumentSync(t *testing.T) {

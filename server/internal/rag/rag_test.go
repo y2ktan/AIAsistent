@@ -366,6 +366,47 @@ func TestIngestRetrieveAndDelete(t *testing.T) {
 	}
 }
 
+func TestIngestProgressOnlyCompletesAfterIndexingSucceeds(t *testing.T) {
+	tests := []struct {
+		name         string
+		embedder     Embedder
+		wantComplete bool
+	}{
+		{name: "successful indexing", embedder: &mockEmbedder{}, wantComplete: true},
+		{name: "embedding failure", embedder: &mockEmbedder{fail: true}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var progress []Progress
+			_, _ = NewService(newMemRAGStore(), DefaultMaxUploadBytes).IngestWithProgress(
+				context.Background(),
+				"Progress test",
+				"progress.txt",
+				[]byte(strings.Repeat("searchable content ", 300)),
+				"admin",
+				tt.embedder,
+				func(event Progress) {
+					progress = append(progress, event)
+				},
+			)
+
+			if len(progress) == 0 || progress[0] != (Progress{Phase: "extracting", Percentage: 0}) {
+				t.Fatalf("unexpected initial progress: %+v", progress)
+			}
+			last := progress[len(progress)-1]
+			if (last.Percentage == 100) != tt.wantComplete {
+				t.Fatalf("completion progress = %+v, wantComplete=%t", last, tt.wantComplete)
+			}
+			for i := 1; i < len(progress); i++ {
+				if progress[i].Percentage < progress[i-1].Percentage {
+					t.Fatalf("progress regressed: %+v", progress)
+				}
+			}
+		})
+	}
+}
+
 func TestReplaceFailedPDFIsAtomic(t *testing.T) {
 	t.Run("success replaces source and chunks", func(t *testing.T) {
 		installFakePDFTools(t)
