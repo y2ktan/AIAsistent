@@ -721,8 +721,7 @@ func TestHostedDocumentSyncThresholdAndPreservesDashboardEntries(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request["model"] != hostedRAGModel {
 				t.Errorf("unexpected RAG index request: %#v, error: %v", request, err)
 			}
-			documentID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/convai/knowledge-base/"), "/rag-index")
-			_, _ = w.Write([]byte(`{"id":"` + documentID + `","status":"succeeded"}`))
+			_, _ = w.Write([]byte(`{"id":"rag_index_1","status":"succeeded"}`))
 		default:
 			t.Errorf("unexpected provider request: %s %s", r.Method, r.URL.String())
 			http.NotFound(w, r)

@@ -446,8 +446,8 @@ func computeHostedRAGIndex(ctx context.Context, client *http.Client, key, docID 
 	if err != nil {
 		return "", err
 	}
-	if response.ID != docID {
-		return "", errors.New("ElevenLabs returned an unverifiable RAG index status.")
+	if !validHostedID(response.ID) {
+		return "", errors.New("ElevenLabs returned an invalid RAG index status.")
 	}
 	switch response.Status {
 	case "succeeded":
