@@ -106,6 +106,7 @@ func (s *Server) Router() http.Handler {
 	mux.Handle("GET /api/v1/admin/stt-models", admin(s.HandleDiscoverSTTModels))
 	mux.Handle("GET /api/v1/admin/voice-languages", admin(s.HandleGetVoiceLanguages))
 	mux.Handle("PUT /api/v1/admin/voice-languages", admin(s.HandleUpdateVoiceLanguages))
+	mux.Handle("GET /api/v1/admin/voice-languages/hosted", admin(s.HandleGetHostedVoiceLanguagePresets))
 
 	mux.Handle("GET /api/v1/admin/mcp-servers", admin(s.HandleListMCPServers))
 	mux.Handle("POST /api/v1/admin/mcp-servers", admin(s.HandleUpsertMCPServer))

@@ -48,8 +48,10 @@ type hostedAgent struct {
 	} `json:"platform_settings"`
 	Conversation *struct {
 		Agent *struct {
-			Subagents json.RawMessage `json:"subagent_config"`
-			Prompt    *struct {
+			Language     string          `json:"language"`
+			FirstMessage string          `json:"first_message"`
+			Subagents    json.RawMessage `json:"subagent_config"`
+			Prompt       *struct {
 				Text          string                 `json:"prompt"`
 				KnowledgeBase []json.RawMessage      `json:"knowledge_base"`
 				RAG           json.RawMessage        `json:"rag"`
@@ -60,6 +62,8 @@ type hostedAgent struct {
 				BuiltIn       map[string]*hostedTool `json:"built_in_tools"`
 			} `json:"prompt"`
 		} `json:"agent"`
+		TTS             json.RawMessage            `json:"tts"`
+		LanguagePresets map[string]json.RawMessage `json:"language_presets"`
 	} `json:"conversation_config"`
 	Workflow            json.RawMessage            `json:"workflow"`
 	ValidatedTools      []hostedTool               `json:"-"`
@@ -395,9 +399,13 @@ func (s *Server) validateHostedConfig(ctx context.Context, config *AgentConfigRe
 	return inspectHostedAgent(ctx, newHostedClient(s.allowPrivate), key, config.ElevenLabsAgentID)
 }
 
-func compileHostedPrompt(config *AgentConfigRecord, skillRecords []skills.Skill) (string, error) {
+func compileHostedPrompt(config *AgentConfigRecord, defaultLanguageCode string, skillRecords []skills.Skill) (string, error) {
 	if config == nil {
 		return "", errors.New("Hosted agent configuration is unavailable.")
+	}
+	defaultLanguage, ok := agent.LookupCatalogLanguage(strings.ToLower(strings.TrimSpace(defaultLanguageCode)))
+	if !ok {
+		return "", errors.New("Hosted default language is unsupported.")
 	}
 	assistantName := strings.TrimSpace(config.AssistantName)
 	if assistantName == "" {
@@ -413,6 +421,11 @@ func compileHostedPrompt(config *AgentConfigRecord, skillRecords []skills.Skill)
 	prompt.WriteString(strconv.Quote(assistantName))
 	prompt.WriteString("\n\nAPPLICATION SYSTEM INSTRUCTIONS\n")
 	prompt.WriteString(strings.TrimSpace(config.SystemInstructions))
+	prompt.WriteString("\n\nHOSTED LANGUAGE PREFERENCE\nPreferred fallback language: ")
+	prompt.WriteString(defaultLanguage.Name)
+	prompt.WriteString(" (")
+	prompt.WriteString(defaultLanguage.Code)
+	prompt.WriteString("). Reply in the user's language whenever it is supported and clear. If it is unsupported or unclear, use the preferred fallback language. This preference does not restrict multilingual replies.")
 
 	if !config.ElevenLabsSkillsSyncEnabled {
 		skillRecords = nil
@@ -471,7 +484,11 @@ func (s *Server) syncHostedPrompt(ctx context.Context, config *AgentConfigRecord
 			return errors.New("Could not load Agent Skills for hosted synchronization.")
 		}
 	}
-	prompt, err := compileHostedPrompt(config, skillRecords)
+	languageSettings, _, err := s.effectiveVoiceLanguages(ctx)
+	if err != nil {
+		return errors.New("Could not load saved language settings for hosted synchronization.")
+	}
+	prompt, err := compileHostedPrompt(config, languageSettings.DefaultCode, skillRecords)
 	if err != nil {
 		return err
 	}
@@ -482,20 +499,32 @@ func (s *Server) syncHostedPrompt(ctx context.Context, config *AgentConfigRecord
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	client := newHostedClient(s.allowPrivate)
-	if _, err := inspectHostedAgent(ctx, client, key, config.ElevenLabsAgentID); err != nil {
+	current, err := loadHostedAgent(ctx, client, key, config.ElevenLabsAgentID)
+	if err != nil {
+		return err
+	}
+	languagePatch, languageExpectation, err := compileHostedLanguagePatch(current, languageSettings)
+	if err != nil {
 		return err
 	}
 	assistantName := strings.TrimSpace(config.AssistantName)
 	if assistantName == "" {
 		assistantName = agent.DefaultAssistantName
 	}
+	agentPatch := map[string]any{"prompt": map[string]string{"prompt": prompt}}
+	for key, value := range languagePatch["agent"].(map[string]any) {
+		agentPatch[key] = value
+	}
+	conversationPatch := map[string]any{"agent": agentPatch}
+	for key, value := range languagePatch {
+		if key == "agent" {
+			continue
+		}
+		conversationPatch[key] = value
+	}
 	payload := map[string]any{
-		"name": assistantName,
-		"conversation_config": map[string]any{
-			"agent": map[string]any{
-				"prompt": map[string]string{"prompt": prompt},
-			},
-		},
+		"name":                assistantName,
+		"conversation_config": conversationPatch,
 	}
 	if err := hostedPatch(
 		ctx,
@@ -512,6 +541,9 @@ func (s *Server) syncHostedPrompt(ctx context.Context, config *AgentConfigRecord
 	}
 	if !config.ElevenLabsSkillsSyncEnabled && verified.Conversation.Agent.Prompt.Text != prompt {
 		return errors.New("Hosted base-only prompt could not be verified. Retry the configuration save or synchronization.")
+	}
+	if err := verifyHostedLanguageSettings(verified, languageExpectation); err != nil {
+		return err
 	}
 	return nil
 }

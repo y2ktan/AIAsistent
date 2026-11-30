@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, FormEvent, DragEvent } from "react";
+import { useEffect, useRef, useState, FormEvent, DragEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -32,6 +32,7 @@ import {
   ELEVENLABS_CATALOG_VOICES,
   ELEVENLABS_MODEL_OPTIONS,
   includeSavedOption,
+  mergeHostedLanguagePresets,
   missingDefaultProviderVoice,
   partitionVoicesByLanguage,
   removeLanguage,
@@ -256,8 +257,11 @@ export default function AdminPage() {
     saved: false,
     catalog: [],
   });
+  const voiceLangsRef = useRef(voiceLangs);
+  voiceLangsRef.current = voiceLangs;
   const [selectedAddLang, setSelectedAddLang] = useState("");
   const [savingVoiceLangs, setSavingVoiceLangs] = useState(false);
+  const [syncingHostedLanguages, setSyncingHostedLanguages] = useState(false);
 
   // MCP state
   const [mcpServers, setMcpServers] = useState<MCPServer[]>([]);
@@ -741,6 +745,54 @@ export default function AdminPage() {
       setNotice({ type: "err", text: err instanceof Error ? err.message : "Failed to save voice languages" });
     } finally {
       setSavingVoiceLangs(false);
+    }
+  }
+
+  async function handleImportHostedLanguages() {
+    setSyncingHostedLanguages(true);
+    setNotice(null);
+    try {
+      const response = await apiFetch<{ languagePresets: { code: string; elevenLabsVoice?: string }[] }>(
+        "/api/v1/admin/voice-languages/hosted"
+      );
+      if (!Array.isArray(response.languagePresets)) {
+        throw new Error("Hosted language presets could not be read.");
+      }
+
+      const current = voiceLangsRef.current;
+      const result = mergeHostedLanguagePresets(
+        current.languages,
+        current.catalog,
+        response.languagePresets
+      );
+      setVoiceLangs({ ...current, languages: result.languages });
+      setSelectedAddLang((selected) => {
+        const available = availableCatalogLanguages(result.languages, current.catalog);
+        return available.some((language) => language.code === selected)
+          ? selected
+          : available[0]?.code || "";
+      });
+
+      const addedNames = result.addedCodes.map(
+        (code) => current.catalog.find((language) => language.code === code)?.name || code
+      );
+      const addedMessage = addedNames.length
+        ? `Added ${addedNames.join(", ")} to the editor. Review and save to keep these changes.`
+        : "No new recognized hosted languages to add.";
+      const unsupportedMessage = result.unsupportedCodes.length
+        ? ` Unsupported hosted preset codes skipped: ${result.unsupportedCodes.join(", ")}.`
+        : "";
+      setNotice({
+        type: result.unsupportedCodes.length ? "err" : "ok",
+        text: `${addedMessage}${unsupportedMessage}`,
+      });
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text: err instanceof Error ? err.message : "Failed to read hosted language presets",
+      });
+    } finally {
+      setSyncingHostedLanguages(false);
     }
   }
 
@@ -1611,11 +1663,25 @@ export default function AdminPage() {
 
           <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/50 p-6">
             <div>
-              <h2 className="text-base font-semibold text-white">{cfg.mode === "elevenlabs_agent" ? "Retained backend voice languages" : "Voice languages"}</h2>
+              <h2 className="text-base font-semibold text-white">Voice languages</h2>
               <p className="mt-1 text-xs text-slate-400">
                 Choose which spoken languages the assistant handles, assign a speech voice per language, and pick one default language for fallback replies.
-                {cfg.mode === "elevenlabs_agent" && " These settings are backend-only and do not change hosted languages or voices."}
+                {cfg.mode === "elevenlabs_agent" && " The hosted agent must already support configured languages; saving syncs assigned ElevenLabs voices and optional greetings to matching language presets. The default language remains fallback guidance."}
               </p>
+              <p className="mt-1 text-xs text-slate-400">
+                Opening greetings are optional. Hosted sessions use the default-language greeting, then English; if English is blank, the dashboard greeting is preserved.
+              </p>
+              {cfg.mode === "elevenlabs_agent" && (
+                <button
+                  type="button"
+                  onClick={handleImportHostedLanguages}
+                  disabled={syncingHostedLanguages}
+                  className="mt-3 flex items-center gap-2 rounded-lg border border-slate-700 px-3 py-2 text-xs text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {syncingHostedLanguages && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {syncingHostedLanguages ? "Syncing languages..." : "Sync languages from ElevenLabs"}
+                </button>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -1754,6 +1820,32 @@ export default function AdminPage() {
                           )}
                         </>
                       )}
+                    </div>
+
+                    <div className="basis-full">
+                      <label
+                        htmlFor={`voice-language-greeting-${lang.code}`}
+                        className="mb-1 block text-[11px] uppercase text-slate-500"
+                      >
+                        Opening greeting (optional)
+                      </label>
+                      <textarea
+                        id={`voice-language-greeting-${lang.code}`}
+                        aria-label={`Opening greeting for ${lang.name}`}
+                        value={lang.greeting ?? ""}
+                        onChange={(e) => {
+                          const greeting = e.target.value;
+                          setVoiceLangs((prev) => ({
+                            ...prev,
+                            languages: prev.languages.map((item) =>
+                              item.code === lang.code ? { ...item, greeting } : item
+                            ),
+                          }));
+                        }}
+                        rows={2}
+                        placeholder={`Optional ${lang.name} greeting`}
+                        className="w-full rounded-lg border border-slate-700/60 bg-slate-900 px-2.5 py-1.5 text-sm text-white"
+                      />
                     </div>
 
                     <label className="flex items-center gap-1.5 text-xs text-slate-300">

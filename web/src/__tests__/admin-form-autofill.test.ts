@@ -18,10 +18,15 @@ const mcpMocks = vi.hoisted(() => ({
   servers: [] as TestMCPServer[],
   updates: [] as { path: string; options?: RequestInit }[],
   agentConfigSaves: [] as Record<string, unknown>[],
+  voiceLanguageSaves: [] as Record<string, unknown>[],
+  voiceLanguageSettings: {} as Record<string, unknown>,
   agentConfig: {} as Record<string, unknown>,
   connectionTests: [] as Record<string, unknown>[],
   connectionError: "",
   saveConfigError: "",
+  voiceLanguageSaveError: "",
+  hostedLanguagePresets: [] as { code: string; elevenLabsVoice?: string }[],
+  hostedLanguageError: "",
   documents: [] as Record<string, unknown>[],
   hostedSyncCalls: 0,
   hostedSyncError: "",
@@ -65,20 +70,18 @@ vi.mock("@/lib/api-client", () => ({
       if (mcpMocks.hostedSyncError) throw new Error(mcpMocks.hostedSyncError);
       return {};
     }
+    if (path.endsWith("/voice-languages/hosted")) {
+      if (mcpMocks.hostedLanguageError) throw new Error(mcpMocks.hostedLanguageError);
+      return { languagePresets: mcpMocks.hostedLanguagePresets };
+    }
     if (path.endsWith("/voice-languages")) {
-      return {
-        languages: [
-          {
-            code: "en",
-            name: "English",
-            voice: "af_heart",
-            elevenLabsVoice: "",
-          },
-        ],
-        defaultLanguage: "en",
-        saved: true,
-        catalog: [],
-      };
+      if (options?.method === "PUT") {
+        if (mcpMocks.voiceLanguageSaveError) throw new Error(mcpMocks.voiceLanguageSaveError);
+        const body = JSON.parse(String(options.body)) as Record<string, unknown>;
+        mcpMocks.voiceLanguageSaves.push(body);
+        return { ...body, saved: true, catalog: mcpMocks.voiceLanguageSettings.catalog };
+      }
+      return mcpMocks.voiceLanguageSettings;
     }
     if (options?.method === "PUT" && path.endsWith("/agent-config")) {
       if (mcpMocks.saveConfigError) throw new Error(mcpMocks.saveConfigError);
@@ -129,10 +132,27 @@ describe("admin form autofill settings", () => {
     mcpMocks.servers = [];
     mcpMocks.updates = [];
     mcpMocks.agentConfigSaves = [];
+    mcpMocks.voiceLanguageSaves = [];
+    mcpMocks.voiceLanguageSettings = {
+      languages: [
+        {
+          code: "en",
+          name: "English",
+          voice: "af_heart",
+          elevenLabsVoice: "",
+        },
+      ],
+      defaultLanguage: "en",
+      saved: true,
+      catalog: [],
+    };
     mcpMocks.agentConfig = {};
     mcpMocks.connectionTests = [];
     mcpMocks.connectionError = "";
     mcpMocks.saveConfigError = "";
+    mcpMocks.voiceLanguageSaveError = "";
+    mcpMocks.hostedLanguagePresets = [{ code: "ms", elevenLabsVoice: "ashraf-voice" }, { code: "unknown" }];
+    mcpMocks.hostedLanguageError = "";
     mcpMocks.documents = [];
     mcpMocks.hostedSyncCalls = 0;
     mcpMocks.hostedSyncError = "";
@@ -508,6 +528,240 @@ describe("admin form autofill settings", () => {
     await act(async () => ragTab?.click());
     expect(container.textContent).toContain("Ready local documents sync additively");
     expect(container.textContent).toContain("dashboard-managed documents are preserved");
+  });
+
+  it("explains saved voice-language settings and points to hosted retry after sync failure", async () => {
+    mcpMocks.agentConfig = { mode: "elevenlabs_agent", elevenLabsAgentId: "agent_fixture" };
+    mcpMocks.voiceLanguageSaveError =
+      'Voice languages were saved locally, but hosted language synchronization failed: provider unavailable. Use the "Sync / retry hosted agent" button on the RAG Knowledge tab to retry.';
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+
+    const agentTab = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("AI Agent")
+    );
+    await act(async () => agentTab?.click());
+    expect(container.textContent).toContain("saving syncs assigned ElevenLabs voices and optional greetings");
+    const saveButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Save Voice Languages")
+    );
+    await act(async () => saveButton?.click());
+
+    expect(container.textContent).toContain("Voice languages were saved locally");
+    expect(container.textContent).toContain("hosted language synchronization failed");
+    expect(container.textContent).toContain("Sync / retry hosted agent");
+
+    const ragTab = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("RAG Knowledge")
+    );
+    await act(async () => ragTab?.click());
+    const retryButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Sync / retry hosted agent")
+    );
+    expect(retryButton).toBeDefined();
+    await act(async () => retryButton?.click());
+    expect(mcpMocks.hostedSyncCalls).toBe(1);
+  });
+
+  it("imports hosted languages into the editable draft without overwriting local settings", async () => {
+    mcpMocks.agentConfig = {
+      mode: "elevenlabs_agent",
+      elevenLabsAgentId: "agent_fixture",
+      speechProvider: "elevenlabs",
+    };
+    mcpMocks.voiceLanguageSettings = {
+      languages: [
+        {
+          code: "en",
+          name: "English",
+          voice: "local-en",
+          elevenLabsVoice: "saved-en",
+          greeting: "Saved greeting",
+        },
+      ],
+      defaultLanguage: "en",
+      saved: true,
+      catalog: [
+        { code: "en", name: "English", script: "latin" },
+        { code: "ms", name: "Malay", script: "latin" },
+        { code: "zh", name: "Mandarin Chinese", script: "han" },
+      ],
+    };
+    mcpMocks.hostedLanguagePresets = [
+      { code: "ms", elevenLabsVoice: "ashraf-voice" },
+      { code: "unknown" },
+      { code: "zh", elevenLabsVoice: "jessica-voice" },
+      { code: "ms", elevenLabsVoice: "duplicate-ms" },
+    ];
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+
+    const agentTab = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("AI Agent")
+    );
+    await act(async () => agentTab?.click());
+
+    const englishGreeting = container.querySelector<HTMLTextAreaElement>(
+      '[aria-label="Opening greeting for English"]'
+    );
+    const setTextareaValue = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      "value"
+    )?.set;
+    await act(async () => {
+      setTextareaValue?.call(englishGreeting, "Unsaved greeting");
+      englishGreeting?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const syncButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Sync languages from ElevenLabs")
+    );
+    expect(syncButton).toBeDefined();
+    await act(async () => syncButton?.click());
+
+    expect(container.querySelector('[aria-label="Opening greeting for Malay"]')).not.toBeNull();
+    expect(container.querySelector<HTMLSelectElement>(
+      '[aria-label="ElevenLabs voice for Malay"]'
+    )?.value).toBe("ashraf-voice");
+    expect(container.querySelector<HTMLTextAreaElement>(
+      '[aria-label="Opening greeting for Malay"]'
+    )?.value).toBe("");
+    expect(container.querySelector<HTMLTextAreaElement>(
+      '[aria-label="Opening greeting for English"]'
+    )?.value).toBe("Unsaved greeting");
+    expect(container.querySelector<HTMLSelectElement>(
+      '[aria-label="ElevenLabs voice for English"]'
+    )?.value).toBe("saved-en");
+    expect(container.querySelector<HTMLInputElement>(
+      'input[name="defaultVoiceLanguage"]:checked'
+    )).not.toBeNull();
+    expect(mcpMocks.voiceLanguageSaves).toHaveLength(0);
+    expect(container.textContent).toContain("Added Malay");
+    expect(container.textContent).toContain("Unsupported hosted preset codes skipped: unknown");
+
+    const saveButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Save Voice Languages")
+    );
+    await act(async () => saveButton?.click());
+    expect(mcpMocks.voiceLanguageSaves).toHaveLength(1);
+    expect(mcpMocks.voiceLanguageSaves[0]).toMatchObject({
+      defaultLanguage: "en",
+      languages: [
+        {
+          code: "en",
+          voice: "local-en",
+          elevenLabsVoice: "saved-en",
+          greeting: "Unsaved greeting",
+        },
+        {
+          code: "ms",
+          voice: "",
+          elevenLabsVoice: "ashraf-voice",
+          greeting: "",
+        },
+        {
+          code: "zh",
+          voice: "",
+          elevenLabsVoice: "jessica-voice",
+          greeting: "",
+        },
+      ],
+    });
+  });
+
+  it("reports when hosted presets have no new catalog languages", async () => {
+    mcpMocks.agentConfig = { mode: "elevenlabs_agent", elevenLabsAgentId: "agent_fixture" };
+    mcpMocks.voiceLanguageSettings = {
+      languages: [{ code: "en", name: "English", voice: "af_heart", elevenLabsVoice: "" }],
+      defaultLanguage: "en",
+      saved: true,
+      catalog: [{ code: "en", name: "English", script: "latin" }],
+    };
+    mcpMocks.hostedLanguagePresets = [{ code: "en" }];
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+    const agentTab = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("AI Agent")
+    );
+    await act(async () => agentTab?.click());
+    const syncButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Sync languages from ElevenLabs")
+    );
+    await act(async () => syncButton?.click());
+
+    expect(container.textContent).toContain("No new recognized hosted languages to add.");
+    expect(mcpMocks.voiceLanguageSaves).toHaveLength(0);
+  });
+
+  it("keeps the language draft unchanged when hosted preset retrieval fails", async () => {
+    mcpMocks.agentConfig = { mode: "elevenlabs_agent", elevenLabsAgentId: "agent_fixture" };
+    mcpMocks.voiceLanguageSettings = {
+      languages: [{ code: "en", name: "English", voice: "af_heart", elevenLabsVoice: "" }],
+      defaultLanguage: "en",
+      saved: true,
+      catalog: [
+        { code: "en", name: "English", script: "latin" },
+        { code: "ms", name: "Malay", script: "latin" },
+      ],
+    };
+    mcpMocks.hostedLanguageError = "Hosted provider unavailable.";
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+    const agentTab = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("AI Agent")
+    );
+    await act(async () => agentTab?.click());
+    const syncButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Sync languages from ElevenLabs")
+    );
+    await act(async () => syncButton?.click());
+
+    expect(container.textContent).toContain("Hosted provider unavailable.");
+    expect(container.querySelector('[aria-label="Opening greeting for Malay"]')).toBeNull();
+    expect(mcpMocks.voiceLanguageSaves).toHaveLength(0);
+  });
+
+  it("saves optional per-language greetings and explains English fallback", async () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+
+    const agentTab = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("AI Agent")
+    );
+    await act(async () => agentTab?.click());
+
+    const greeting = container.querySelector<HTMLTextAreaElement>(
+      '[aria-label="Opening greeting for English"]'
+    );
+    expect(greeting).not.toBeNull();
+    expect(container.textContent).toContain("default-language greeting, then English");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value"
+      )?.set;
+      setter?.call(greeting, "Hello, welcome!");
+      greeting?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const saveButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Save Voice Languages")
+    );
+    await act(async () => saveButton?.click());
+
+    expect(mcpMocks.voiceLanguageSaves[0]?.languages).toEqual([
+      expect.objectContaining({ code: "en", greeting: "Hello, welcome!" }),
+    ]);
   });
 
   it.each([

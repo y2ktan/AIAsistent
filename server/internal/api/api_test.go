@@ -967,7 +967,7 @@ func TestVoiceLanguagesAdminAPI(t *testing.T) {
 	}
 
 	// 3. Add Japanese and remove Malay, then verify persistence
-	req = httptest.NewRequest(http.MethodPut, "/api/v1/admin/voice-languages", bytes.NewBufferString(`{"defaultLanguage":"en","languages":[{"code":"en","voice":"af_heart"},{"code":"zh","voice":"zf_xiaoxiao"},{"code":"ja","voice":""}]}`))
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/admin/voice-languages", bytes.NewBufferString(`{"defaultLanguage":"en","languages":[{"code":"en","voice":"af_heart","greeting":"Hello there!"},{"code":"zh","voice":"zf_xiaoxiao"},{"code":"ja","voice":"","greeting":""}]}`))
 	req.AddCookie(adminCookie)
 	req.Header.Set("Origin", "https://aegis.local")
 	req.Header.Set("X-CSRF-Token", bootResp.CSRFToken)
@@ -982,7 +982,8 @@ func TestVoiceLanguagesAdminAPI(t *testing.T) {
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	_ = json.Unmarshal(rec.Body.Bytes(), &getResp)
-	if !getResp.Saved || len(getResp.Languages) != 3 || getResp.Languages[2].Code != "ja" {
+	if !getResp.Saved || len(getResp.Languages) != 3 || getResp.Languages[2].Code != "ja" ||
+		getResp.Languages[0].Greeting != "Hello there!" || getResp.Languages[2].Greeting != "" {
 		t.Fatalf("expected persisted 3 languages with ja, got %+v", getResp)
 	}
 

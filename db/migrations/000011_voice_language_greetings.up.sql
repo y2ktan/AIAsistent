@@ -1,0 +1,2 @@
+ALTER TABLE voice_languages
+    ADD COLUMN IF NOT EXISTS greeting TEXT NOT NULL DEFAULT '';

@@ -19,6 +19,7 @@ type VoiceLanguage struct {
 	Name            string `json:"name"`
 	Voice           string `json:"voice"`
 	ElevenLabsVoice string `json:"elevenLabsVoice"`
+	Greeting        string `json:"greeting"`
 }
 
 type VoiceLanguageSettings struct {

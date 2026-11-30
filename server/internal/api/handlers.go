@@ -1365,7 +1365,40 @@ func (s *Server) HandleGetVoiceLanguages(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (s *Server) HandleGetHostedVoiceLanguagePresets(w http.ResponseWriter, r *http.Request) {
+	config, err := s.adminStore.GetAgentConfig(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted configuration"})
+		return
+	}
+	if config == nil || config.Mode != "elevenlabs_agent" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "hosted mode must be active before importing languages"})
+		return
+	}
+	key, err := s.hostedKey(config)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	hosted, err := loadHostedAgent(ctx, newHostedClient(s.allowPrivate), key, config.ElevenLabsAgentID)
+	if err != nil {
+		writeJSON(w, hostedErrorStatus(err), map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"languagePresets": hostedLanguagePresetInfos(hosted),
+	})
+}
+
 func (s *Server) HandleUpdateVoiceLanguages(w http.ResponseWriter, r *http.Request) {
+	s.withHostedMCPAdmin(w, r, func(locked *Server, r *http.Request) {
+		locked.updateVoiceLanguages(w, r)
+	})
+}
+
+func (s *Server) updateVoiceLanguages(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Languages       []agent.VoiceLanguage `json:"languages"`
 		DefaultLanguage string                `json:"defaultLanguage"`
@@ -1390,6 +1423,7 @@ func (s *Server) HandleUpdateVoiceLanguages(w http.ResponseWriter, r *http.Reque
 			Name:            name,
 			Voice:           strings.TrimSpace(l.Voice),
 			ElevenLabsVoice: strings.TrimSpace(l.ElevenLabsVoice),
+			Greeting:        strings.TrimSpace(l.Greeting),
 		})
 	}
 
@@ -1427,11 +1461,23 @@ func (s *Server) HandleUpdateVoiceLanguages(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save voice languages"})
 		return
 	}
-	s.audit(r.Context(), r, "admin.voice_languages.update", "voice_languages", "default", "success", map[string]any{
+	auditMetadata := map[string]any{
 		"added":           added,
 		"removed":         removed,
 		"defaultLanguage": next.DefaultCode,
-	})
+	}
+	if cfg.Mode == "elevenlabs_agent" {
+		if err := s.syncHostedPrompt(r.Context(), cfg); err != nil {
+			auditMetadata["hostedSyncFailed"] = true
+			s.audit(r.Context(), r, "admin.voice_languages.update", "voice_languages", "default", "partial_failure", auditMetadata)
+			writeJSON(w, http.StatusBadGateway, map[string]string{
+				"error": "Voice languages were saved locally, but hosted language synchronization failed: " + err.Error() +
+					" Use the \"Sync / retry hosted agent\" button on the RAG Knowledge tab to retry.",
+			})
+			return
+		}
+	}
+	s.audit(r.Context(), r, "admin.voice_languages.update", "voice_languages", "default", "success", auditMetadata)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"languages":       next.Languages,
 		"defaultLanguage": next.DefaultCode,

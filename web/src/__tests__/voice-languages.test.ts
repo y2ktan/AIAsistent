@@ -7,6 +7,7 @@ import {
   ELEVENLABS_CATALOG_VOICES,
   ELEVENLABS_MODEL_OPTIONS,
   includeSavedOption,
+  mergeHostedLanguagePresets,
   missingDefaultProviderVoice,
   partitionVoicesByLanguage,
   removeLanguage,
@@ -33,6 +34,48 @@ describe("voice-languages helpers", () => {
 
     // Duplicate add is a no-op
     expect(addLanguage(added, catalog, "ja")).toEqual(added);
+  });
+
+  it("merges only recognized hosted languages without changing local rows", () => {
+    const initial: VoiceLanguage[] = [
+      {
+        code: "en",
+        name: "English",
+        voice: "af_heart",
+        elevenLabsVoice: "saved-en",
+        greeting: "Hello",
+      },
+      {
+        code: "zh",
+        name: "Mandarin Chinese",
+        voice: "zf_xiaoxiao",
+        elevenLabsVoice: "saved-zh",
+        greeting: "你好",
+      },
+    ];
+
+    const result = mergeHostedLanguagePresets(initial, catalog, [
+      { code: " ja ", elevenLabsVoice: " voice-ja " },
+      { code: "zh", elevenLabsVoice: "remote-zh" },
+      { code: "JA", elevenLabsVoice: "duplicate-ja" },
+      { code: "fr" },
+      { code: "fr" },
+      { code: "" },
+    ]);
+
+    expect(result.languages).toEqual([
+      ...initial,
+      {
+        code: "ja",
+        name: "Japanese",
+        voice: "",
+        elevenLabsVoice: "voice-ja",
+        greeting: "",
+      },
+    ]);
+    expect(result.addedCodes).toEqual(["ja"]);
+    expect(result.unsupportedCodes).toEqual(["fr"]);
+    expect(initial).toHaveLength(2);
   });
 
   it("prevents removing the default language while allowing non-default removal", () => {

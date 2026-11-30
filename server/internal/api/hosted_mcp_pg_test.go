@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"aegis-voice/server/internal/agent"
 	"aegis-voice/server/internal/mcp"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -177,6 +178,20 @@ func TestHostedSyncOptionsMigrationDefaults(t *testing.T) {
 		t.Fatal("existing agent configuration did not retain enabled hosted synchronization defaults")
 	}
 	store := NewPGAdminStore(pool)
+	voiceSettings := agent.VoiceLanguageSettings{
+		DefaultCode: "en",
+		Languages: []agent.VoiceLanguage{
+			{Code: "en", Name: "English", Voice: "english-voice", Greeting: "Hello there!"},
+		},
+	}
+	if err := store.ReplaceVoiceLanguages(ctx, voiceSettings); err != nil {
+		t.Fatal(err)
+	}
+	savedLanguages, languagesFound, err := store.GetVoiceLanguages(ctx)
+	if err != nil || !languagesFound || len(savedLanguages.Languages) != 1 ||
+		savedLanguages.Languages[0].Greeting != "Hello there!" {
+		t.Fatalf("voice-language greeting did not round trip: %#v saved=%t err=%v", savedLanguages, languagesFound, err)
+	}
 	config, err := store.GetAgentConfig(ctx)
 	if err != nil || !config.ElevenLabsRAGSyncEnabled || !config.ElevenLabsSkillsSyncEnabled {
 		t.Fatalf("zero-row configuration did not default both policies to enabled: %#v err=%v", config, err)

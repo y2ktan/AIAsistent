@@ -585,7 +585,7 @@ func (s *PGAdminStore) ListAuditLogs(ctx context.Context, limit, offset int) ([]
 
 func (s *PGAdminStore) GetVoiceLanguages(ctx context.Context) (agent.VoiceLanguageSettings, bool, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT code, name, voice, elevenlabs_voice, is_default
+		SELECT code, name, voice, elevenlabs_voice, greeting, is_default
 		FROM voice_languages
 		ORDER BY position ASC, code ASC
 	`)
@@ -598,7 +598,7 @@ func (s *PGAdminStore) GetVoiceLanguages(ctx context.Context) (agent.VoiceLangua
 	for rows.Next() {
 		var l agent.VoiceLanguage
 		var isDef bool
-		if err := rows.Scan(&l.Code, &l.Name, &l.Voice, &l.ElevenLabsVoice, &isDef); err != nil {
+		if err := rows.Scan(&l.Code, &l.Name, &l.Voice, &l.ElevenLabsVoice, &l.Greeting, &isDef); err != nil {
 			return agent.VoiceLanguageSettings{}, false, err
 		}
 		out.Languages = append(out.Languages, l)
@@ -638,9 +638,9 @@ func (s *PGAdminStore) ReplaceVoiceLanguages(ctx context.Context, cfg agent.Voic
 	for i, l := range cfg.Languages {
 		isDef := l.Code == cfg.DefaultCode
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO voice_languages (code, name, voice, elevenlabs_voice, is_default, position, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, NOW())
-		`, l.Code, l.Name, l.Voice, l.ElevenLabsVoice, isDef, i); err != nil {
+			INSERT INTO voice_languages (code, name, voice, elevenlabs_voice, greeting, is_default, position, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+		`, l.Code, l.Name, l.Voice, l.ElevenLabsVoice, l.Greeting, isDef, i); err != nil {
 			return err
 		}
 	}

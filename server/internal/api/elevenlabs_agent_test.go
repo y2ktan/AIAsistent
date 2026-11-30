@@ -20,7 +20,41 @@ import (
 )
 
 const hostedFixture = `{"agent_id":"agent_fixture","version_id":"version_fixture","platform_settings":{"auth":{"enable_auth":true}},"conversation_config":{"agent":{"prompt":{"tool_ids":[],"tools":[],"mcp_server_ids":[],"native_mcp_server_ids":[],"built_in_tools":{"end_call":null}}}}}`
+const hostedLanguageFixture = `{"agent_id":"agent_fixture","version_id":"version_fixture","platform_settings":{"auth":{"enable_auth":true}},"conversation_config":{"agent":{"language":"en","first_message":"Dashboard greeting","prompt":{"tool_ids":[],"tools":[],"mcp_server_ids":[],"native_mcp_server_ids":[],"built_in_tools":{"end_call":null}}},"tts":{"voice_id":"dashboard-en","model_id":"eleven_flash_v2_5","stability":0.4},"language_presets":{"zh":{"overrides":{"agent":{"first_message":"Dashboard Mandarin","language":"zh"},"tts":{"voice_id":"dashboard-zh","stability":0.6}},"dashboard_setting":"keep"},"ms":{"overrides":{"agent":{"first_message":"Dashboard Malay"},"tts":{"voice_id":"dashboard-ms"}}},"fr":{"overrides":{"agent":{"first_message":"Bonjour"},"tts":{"voice_id":"dashboard-fr"}}}}}}`
 const hostedFixtureKey = "fixture-elevenlabs-secret"
+
+func mergeHostedFixturePatch(t *testing.T, fixture string, patch any) string {
+	t.Helper()
+	var current, update map[string]any
+	if err := json.Unmarshal([]byte(fixture), &current); err != nil {
+		t.Fatal(err)
+	}
+	encodedPatch, err := json.Marshal(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encodedPatch, &update); err != nil {
+		t.Fatal(err)
+	}
+	var merge func(map[string]any, map[string]any)
+	merge = func(dst, src map[string]any) {
+		for key, value := range src {
+			srcObject, srcIsObject := value.(map[string]any)
+			dstObject, dstIsObject := dst[key].(map[string]any)
+			if srcIsObject && dstIsObject {
+				merge(dstObject, srcObject)
+				continue
+			}
+			dst[key] = value
+		}
+	}
+	merge(current, update)
+	encoded, err := json.Marshal(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
 
 func TestInspectHostedAgent(t *testing.T) {
 	tests := []struct {
@@ -117,6 +151,208 @@ func TestHostedSyncOptionsDefaultEnabled(t *testing.T) {
 	if !config.ElevenLabsRAGSyncEnabled || !config.ElevenLabsSkillsSyncEnabled {
 		t.Fatal("new hosted synchronization policies must default to enabled")
 	}
+}
+
+func TestHostedLanguagePresetPatchUsesVoiceAndGreetingFallbacks(t *testing.T) {
+	var hosted hostedAgent
+	if err := json.Unmarshal([]byte(hostedLanguageFixture), &hosted); err != nil {
+		t.Fatal(err)
+	}
+	settings := agent.VoiceLanguageSettings{
+		DefaultCode: "zh",
+		Languages: []agent.VoiceLanguage{
+			{Code: "en", Name: "English", ElevenLabsVoice: "app-en", Greeting: "Hello!"},
+			{Code: "zh", Name: "Mandarin Chinese", ElevenLabsVoice: "app-zh", Greeting: "你好！"},
+			{Code: "ms", Name: "Malay"},
+		},
+	}
+	patch, expected, err := compileHostedLanguagePatch(&hosted, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patchJSON, err := json.Marshal(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(patchJSON, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["language_presets"] == nil {
+		t.Fatalf("language preset patch was omitted: %s", patchJSON)
+	}
+	agentPatch := decoded["agent"].(map[string]any)
+	if agentPatch["first_message"] != "你好！" {
+		t.Fatalf("default-language greeting not selected: %#v", agentPatch)
+	}
+	if voiceID := decoded["tts"].(map[string]any)["voice_id"]; voiceID != "app-en" {
+		t.Fatalf("primary-language voice not synchronized: %#v", decoded["tts"])
+	}
+	presets := decoded["language_presets"].(map[string]any)
+	zh := presets["zh"].(map[string]any)
+	zhOverrides := zh["overrides"].(map[string]any)
+	if zhOverrides["agent"].(map[string]any)["first_message"] != "你好！" ||
+		zhOverrides["tts"].(map[string]any)["voice_id"] != "app-zh" ||
+		zh["dashboard_setting"] != "keep" {
+		t.Fatalf("localized preset values or dashboard fields were not preserved: %#v", zh)
+	}
+	ms := presets["ms"].(map[string]any)
+	msOverrides := ms["overrides"].(map[string]any)
+	if msOverrides["agent"].(map[string]any)["first_message"] != "Hello!" ||
+		msOverrides["tts"].(map[string]any)["voice_id"] != "app-zh" {
+		t.Fatalf("Malay did not use English greeting and default voice fallbacks: %#v", ms)
+	}
+	if _, changed := expected.Presets["fr"]; changed {
+		t.Fatal("unconfigured dashboard preset should not be application-managed")
+	}
+
+	updatedFixture := mergeHostedFixturePatch(t, hostedLanguageFixture, map[string]any{
+		"conversation_config": patch,
+	})
+	var updated hostedAgent
+	if err := json.Unmarshal([]byte(updatedFixture), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyHostedLanguageSettings(&updated, expected); err != nil {
+		t.Fatalf("merged language settings did not verify: %v; primary=%q expected=%q fixture=%s", err,
+			updated.Conversation.Agent.FirstMessage, expected.PrimaryFirstMessage, updatedFixture)
+	}
+	if !strings.Contains(updatedFixture, `"model_id":"eleven_flash_v2_5"`) ||
+		!strings.Contains(updatedFixture, `"first_message":"Bonjour"`) {
+		t.Fatal("language synchronization changed unrelated dashboard settings")
+	}
+}
+
+func TestHostedLanguagePatchLeavesDashboardVoiceAndGreetingWhenUnconfigured(t *testing.T) {
+	var hosted hostedAgent
+	if err := json.Unmarshal([]byte(hostedLanguageFixture), &hosted); err != nil {
+		t.Fatal(err)
+	}
+	settings := agent.VoiceLanguageSettings{
+		DefaultCode: "en",
+		Languages: []agent.VoiceLanguage{
+			{Code: "en", Name: "English"},
+			{Code: "zh", Name: "Mandarin Chinese"},
+		},
+	}
+	patch, _, err := compileHostedLanguagePatch(&hosted, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patch) != 1 || len(patch["agent"].(map[string]any)) != 0 {
+		t.Fatalf("unconfigured dashboard settings should not be overridden: %#v", patch)
+	}
+
+	settings.Languages[1].Code = "yue"
+	settings.Languages[1].Name = "Cantonese"
+	settings.Languages[1].ElevenLabsVoice = "app-yue"
+	hosted.Conversation.LanguagePresets = map[string]json.RawMessage{
+		"fr": json.RawMessage(`{"overrides":{}}`),
+	}
+	if _, _, err := compileHostedLanguagePatch(&hosted, settings); err == nil ||
+		!strings.Contains(err.Error(), `"yue"`) {
+		t.Fatal("configured language without a hosted preset must fail synchronization")
+	}
+}
+
+func TestHostedLanguagePresetDiscoveryAPI(t *testing.T) {
+	t.Run("returns sorted preset codes and assigned voice IDs only", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("xi-api-key") != hostedFixtureKey {
+				t.Error("missing server-held credential")
+			}
+			_, _ = w.Write([]byte(hostedLanguageFixture))
+		}))
+		defer upstream.Close()
+		previous := elevenLabsAdminAPIBaseURL
+		elevenLabsAdminAPIBaseURL = upstream.URL
+		defer func() { elevenLabsAdminAPIBaseURL = previous }()
+
+		store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+		store.agentCfg.Mode = "elevenlabs_agent"
+		response := hostedAPIRequest(router, cookie, http.MethodGet, "/api/v1/admin/voice-languages/hosted", "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("hosted language import failed: %d %s", response.Code, response.Body.String())
+		}
+		var result struct {
+			LanguagePresets []struct {
+				Code            string `json:"code"`
+				ElevenLabsVoice string `json:"elevenLabsVoice"`
+			} `json:"languagePresets"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		codes := make([]string, len(result.LanguagePresets))
+		voices := map[string]string{}
+		for i, preset := range result.LanguagePresets {
+			codes[i] = preset.Code
+			voices[preset.Code] = preset.ElevenLabsVoice
+		}
+		if strings.Join(codes, ",") != "fr,ms,zh" {
+			t.Fatalf("unexpected hosted preset codes: %v", codes)
+		}
+		if voices["ms"] != "dashboard-ms" || voices["zh"] != "dashboard-zh" || voices["fr"] != "dashboard-fr" {
+			t.Fatalf("unexpected hosted preset voice assignments: %v", voices)
+		}
+		if strings.Contains(response.Body.String(), "first_message") ||
+			strings.Contains(response.Body.String(), hostedFixtureKey) {
+			t.Fatalf("endpoint returned unrelated hosted configuration or credential details: %s", response.Body.String())
+		}
+	})
+
+	t.Run("reports missing hosted credential", func(t *testing.T) {
+		store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+		store.agentCfg.Mode = "elevenlabs_agent"
+		store.agentCfg.ElevenLabsAPIKeyCiphertext = nil
+		response := hostedAPIRequest(router, cookie, http.MethodGet, "/api/v1/admin/voice-languages/hosted", "")
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("expected missing credential to fail, got %d %s", response.Code, response.Body.String())
+		}
+	})
+
+	t.Run("sanitizes provider failures", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"private upstream detail"}`))
+		}))
+		defer upstream.Close()
+		previous := elevenLabsAdminAPIBaseURL
+		elevenLabsAdminAPIBaseURL = upstream.URL
+		defer func() { elevenLabsAdminAPIBaseURL = previous }()
+
+		store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+		store.agentCfg.Mode = "elevenlabs_agent"
+		response := hostedAPIRequest(router, cookie, http.MethodGet, "/api/v1/admin/voice-languages/hosted", "")
+		if response.Code != http.StatusBadGateway {
+			t.Fatalf("expected provider failure, got %d %s", response.Code, response.Body.String())
+		}
+		if strings.Contains(response.Body.String(), "private upstream detail") {
+			t.Fatal("provider error body was disclosed")
+		}
+	})
+
+	t.Run("denies non-admin access", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls.Add(1)
+			_, _ = w.Write([]byte(hostedLanguageFixture))
+		}))
+		defer upstream.Close()
+		previous := elevenLabsAdminAPIBaseURL
+		elevenLabsAdminAPIBaseURL = upstream.URL
+		defer func() { elevenLabsAdminAPIBaseURL = previous }()
+
+		store, router, cookie := newHostedAPITest(t, auth.RoleUser)
+		store.agentCfg.Mode = "elevenlabs_agent"
+		response := hostedAPIRequest(router, cookie, http.MethodGet, "/api/v1/admin/voice-languages/hosted", "")
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("expected non-admin access to be denied, got %d %s", response.Code, response.Body.String())
+		}
+		if upstreamCalls.Load() != 0 {
+			t.Fatal("non-admin request reached ElevenLabs")
+		}
+	})
 }
 
 func TestHostedSyncOptionsStrictAdminPersistence(t *testing.T) {
@@ -287,7 +523,7 @@ func TestCompileHostedPromptIncludesOnlyEnabledSkillsDeterministically(t *testin
 		{ID: "a", Name: "Alpha", Description: "First skill", Instructions: "Alpha instructions.", Enabled: true},
 	}
 
-	prompt, err := compileHostedPrompt(config, skillRecords)
+	prompt, err := compileHostedPrompt(config, "zh", skillRecords)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,6 +533,9 @@ func TestCompileHostedPromptIncludesOnlyEnabledSkillsDeterministically(t *testin
 	for _, expected := range []string{
 		"Aegis",
 		"Follow the application policy.",
+		"Preferred fallback language: Mandarin Chinese (zh)",
+		"Reply in the user's language whenever it is supported and clear.",
+		"This preference does not restrict multilingual replies.",
 		"Alpha instructions.",
 		"Zulu instructions.",
 		"First reference.",
@@ -319,8 +558,20 @@ func TestCompileHostedPromptIncludesOnlyEnabledSkillsDeterministically(t *testin
 	}
 }
 
+func TestCompileHostedPromptUsesEnglishAsInitialFallback(t *testing.T) {
+	languageSettings := agent.InitialVoiceLanguageSettings("english-voice")
+	prompt, err := compileHostedPrompt(&AgentConfigRecord{AssistantName: "Aegis"}, languageSettings.DefaultCode, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, "Preferred fallback language: English (en)") ||
+		!strings.Contains(prompt, "Reply in the user's language whenever it is supported and clear.") {
+		t.Fatalf("hosted prompt did not preserve the English default and multilingual behavior: %q", prompt)
+	}
+}
+
 func TestCompileHostedPromptRejectsOverBudgetSkillBundle(t *testing.T) {
-	_, err := compileHostedPrompt(&AgentConfigRecord{AssistantName: "Aegis", ElevenLabsSkillsSyncEnabled: true}, []skills.Skill{
+	_, err := compileHostedPrompt(&AgentConfigRecord{AssistantName: "Aegis", ElevenLabsSkillsSyncEnabled: true}, "en", []skills.Skill{
 		{Name: "large", Enabled: true, Instructions: strings.Repeat("x", maxHostedPromptBytes)},
 	})
 	if err == nil || !strings.Contains(err.Error(), "byte limit") {
@@ -331,7 +582,7 @@ func TestCompileHostedPromptRejectsOverBudgetSkillBundle(t *testing.T) {
 func TestCompileHostedPromptDisabledSkillsRetainsBase(t *testing.T) {
 	prompt, err := compileHostedPrompt(&AgentConfigRecord{
 		AssistantName: "Support", SystemInstructions: "Follow the application policy.",
-	}, []skills.Skill{
+	}, "en", []skills.Skill{
 		{Name: "invalid", Enabled: true, Instructions: "\xff" + strings.Repeat("x", maxHostedPromptBytes)},
 	})
 	if err != nil {
@@ -342,6 +593,13 @@ func TestCompileHostedPromptDisabledSkillsRetainsBase(t *testing.T) {
 		!strings.Contains(prompt, "Follow the application policy.") ||
 		strings.Contains(prompt, "DECLARATIVE AGENT SKILL") {
 		t.Fatalf("disabled skills did not produce a base-only prompt: %q", prompt)
+	}
+}
+
+func TestCompileHostedPromptRejectsUnknownDefaultLanguage(t *testing.T) {
+	_, err := compileHostedPrompt(&AgentConfigRecord{AssistantName: "Aegis"}, "unknown", nil)
+	if err == nil || !strings.Contains(err.Error(), "default language") {
+		t.Fatalf("expected unsupported default language error, got %v", err)
 	}
 }
 
@@ -500,18 +758,32 @@ func TestHostedDisabledSkillMutationsStayLocal(t *testing.T) {
 
 func TestHostedManualSyncWithSkillsDisabled(t *testing.T) {
 	var prompt string
+	var patchCount int
+	fixture := hostedLanguageFixture
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPatch {
 			var payload map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 				t.Error(err)
-			}
-			if _, named := payload["name"]; named {
+			} else if payload["name"] != nil {
+				if len(payload) != 2 || payload["name"] == nil {
+					t.Errorf("hosted sync overwrote fields outside the server-managed prompt: %#v", payload)
+				}
+				conversationConfig, ok := payload["conversation_config"].(map[string]any)
+				if !ok {
+					t.Errorf("hosted sync omitted conversation config: %#v", payload)
+				} else if agentConfig, ok := conversationConfig["agent"].(map[string]any); !ok ||
+					agentConfig["prompt"] == nil || agentConfig["first_message"] == nil {
+					t.Errorf("hosted sync omitted the prompt or opening greeting: %#v", payload)
+				}
+				patchCount++
 				prompt = hostedPromptFromPayload(t, payload)
+				if patchCount > 1 {
+					fixture = mergeHostedFixturePatch(t, fixture, payload)
+				}
 			}
 		}
-		encoded, _ := json.Marshal(prompt)
-		_, _ = w.Write([]byte(strings.Replace(hostedFixture, `"prompt":{"tool_ids"`, `"prompt":{"prompt":`+string(encoded)+`,"tool_ids"`, 1)))
+		_, _ = w.Write([]byte(fixture))
 	}))
 	defer upstream.Close()
 	previous := elevenLabsAdminAPIBaseURL
@@ -520,14 +792,159 @@ func TestHostedManualSyncWithSkillsDisabled(t *testing.T) {
 	store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
 	store.agentCfg.Mode = "elevenlabs_agent"
 	store.agentCfg.ElevenLabsSkillsSyncEnabled = false
+	store.voiceLangs = &agent.VoiceLanguageSettings{
+		DefaultCode: "zh",
+		Languages: []agent.VoiceLanguage{
+			{Code: "en", Name: "English", Voice: "local-en", ElevenLabsVoice: "hosted-en", Greeting: "Hello!"},
+			{Code: "zh", Name: "Mandarin Chinese", Voice: "local-zh", ElevenLabsVoice: "hosted-zh", Greeting: "你好！"},
+		},
+	}
 	store.agentSkills["unavailable"] = &skills.Skill{
 		ID: "unavailable", Name: "unavailable", Enabled: true,
 		Instructions: strings.Repeat("x", maxHostedPromptBytes), AllowedTools: []string{"unavailable"},
 	}
 	response := hostedAPIRequest(router, cookie, http.MethodPost, "/api/v1/admin/agent-config/sync", `{}`)
+	if response.Code == http.StatusOK || !strings.Contains(response.Body.String(), "could not be verified") {
+		t.Fatalf("unverified hosted prompt was reported as synchronized: %d %s", response.Code, response.Body.String())
+	}
+	response = hostedAPIRequest(router, cookie, http.MethodPost, "/api/v1/admin/agent-config/sync", `{}`)
 	if response.Code != http.StatusOK || !strings.HasPrefix(prompt, agent.SecurityBoundaryPreamble) ||
+		!strings.Contains(prompt, "Preferred fallback language: Mandarin Chinese (zh)") ||
+		!strings.Contains(prompt, "This preference does not restrict multilingual replies.") ||
 		strings.Contains(prompt, "DECLARATIVE AGENT SKILL") {
 		t.Fatalf("disabled skills blocked manual base prompt sync: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestHostedLanguageSettingsSync(t *testing.T) {
+	tests := []struct {
+		name                string
+		mode                string
+		verifyPrompt        bool
+		wantStatus          int
+		wantHostedRequests  int32
+		wantSyncErrorNotice bool
+	}{
+		{name: "active hosted mode syncs default", mode: "elevenlabs_agent", verifyPrompt: true, wantStatus: http.StatusOK, wantHostedRequests: 3},
+		{name: "failed verification keeps local settings", mode: "elevenlabs_agent", wantStatus: http.StatusBadGateway, wantHostedRequests: 3, wantSyncErrorNotice: true},
+		{name: "inactive hosted agent is untouched", mode: "cascaded", wantStatus: http.StatusOK},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var hostedRequests atomic.Int32
+			var prompt string
+			fixture := hostedLanguageFixture
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hostedRequests.Add(1)
+				if r.Method == http.MethodPatch {
+					var payload map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						t.Error(err)
+					} else if payload["name"] != nil {
+						prompt = hostedPromptFromPayload(t, payload)
+						if test.verifyPrompt {
+							fixture = mergeHostedFixturePatch(t, fixture, payload)
+						}
+					}
+				}
+				_, _ = w.Write([]byte(fixture))
+			}))
+			defer upstream.Close()
+			previous := elevenLabsAdminAPIBaseURL
+			elevenLabsAdminAPIBaseURL = upstream.URL
+			defer func() { elevenLabsAdminAPIBaseURL = previous }()
+
+			store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+			store.agentCfg.Mode = test.mode
+			store.agentCfg.ElevenLabsSkillsSyncEnabled = false
+			store.voiceLangs = &agent.VoiceLanguageSettings{
+				DefaultCode: "en",
+				Languages: []agent.VoiceLanguage{
+					{Code: "en", Name: "English", Voice: "local-en", ElevenLabsVoice: "hosted-en", Greeting: "Hello there!"},
+					{Code: "zh", Name: "Mandarin Chinese", Voice: "local-zh", ElevenLabsVoice: "hosted-zh", Greeting: "你好！"},
+				},
+			}
+			body := `{"defaultLanguage":"zh","languages":[{"code":"en","voice":"local-en","elevenLabsVoice":"hosted-en","greeting":"Hello there!"},{"code":"zh","voice":"local-zh","elevenLabsVoice":"hosted-zh","greeting":"你好！"}]}`
+			response := hostedAPIRequest(router, cookie, http.MethodPut, "/api/v1/admin/voice-languages", body)
+			if response.Code != test.wantStatus {
+				t.Fatalf("unexpected language save status %d: %s", response.Code, response.Body.String())
+			}
+			if store.voiceLangs == nil || store.voiceLangs.DefaultCode != "zh" {
+				t.Fatalf("admin default was not persisted: %+v", store.voiceLangs)
+			}
+			if hostedRequests.Load() != test.wantHostedRequests {
+				t.Fatalf("unexpected hosted request count %d, want %d", hostedRequests.Load(), test.wantHostedRequests)
+			}
+			if test.mode == "elevenlabs_agent" && test.wantSyncErrorNotice {
+				if !strings.Contains(response.Body.String(), "saved locally") ||
+					!strings.Contains(response.Body.String(), "hosted language synchronization failed") ||
+					!strings.Contains(response.Body.String(), "Sync / retry hosted agent") {
+					t.Fatalf("partial hosted sync failure was not explicit: %s", response.Body.String())
+				}
+			}
+			if test.verifyPrompt && (!strings.Contains(prompt, "Preferred fallback language: Mandarin Chinese (zh)") ||
+				!strings.Contains(prompt, "This preference does not restrict multilingual replies.")) {
+				t.Fatalf("hosted prompt did not receive the saved default-language preference: %s", prompt)
+			}
+		})
+	}
+}
+
+func TestHostedLanguageSyncFailureCanBeRetried(t *testing.T) {
+	var failPatch atomic.Bool
+	failPatch.Store(true)
+	fixture := hostedLanguageFixture
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			if failPatch.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Error(err)
+			} else {
+				fixture = mergeHostedFixturePatch(t, fixture, payload)
+			}
+		}
+		_, _ = w.Write([]byte(fixture))
+	}))
+	defer upstream.Close()
+	previous := elevenLabsAdminAPIBaseURL
+	elevenLabsAdminAPIBaseURL = upstream.URL
+	defer func() { elevenLabsAdminAPIBaseURL = previous }()
+
+	store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+	store.agentCfg.Mode = "elevenlabs_agent"
+	store.agentCfg.ElevenLabsSkillsSyncEnabled = false
+	body := `{"defaultLanguage":"zh","languages":[{"code":"en","elevenLabsVoice":"hosted-en","greeting":"Hello!"},{"code":"zh","elevenLabsVoice":"hosted-zh","greeting":"你好！"}]}`
+	response := hostedAPIRequest(router, cookie, http.MethodPut, "/api/v1/admin/voice-languages", body)
+	if response.Code != http.StatusBadGateway ||
+		!strings.Contains(response.Body.String(), "saved locally") ||
+		!strings.Contains(response.Body.String(), "hosted language synchronization failed") {
+		t.Fatalf("provider failure was not reported as a partial save: %d %s", response.Code, response.Body.String())
+	}
+	if store.voiceLangs == nil || store.voiceLangs.Languages[1].Greeting != "你好！" {
+		t.Fatalf("provider failure rolled back locally saved language settings: %+v", store.voiceLangs)
+	}
+
+	failPatch.Store(false)
+	response = hostedAPIRequest(router, cookie, http.MethodPost, "/api/v1/admin/agent-config/sync", `{}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("hosted language retry failed: %d %s", response.Code, response.Body.String())
+	}
+	var hosted hostedAgent
+	if err := json.Unmarshal([]byte(fixture), &hosted); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyHostedLanguageSettings(&hosted, hostedLanguageExpectation{
+		PrimaryFirstMessage: "你好！",
+		PrimaryVoiceID:      "hosted-en",
+		Presets: map[string]hostedLanguagePresetExpectation{
+			"zh": {FirstMessage: "你好！", VoiceID: "hosted-zh"},
+		},
+	}); err != nil {
+		t.Fatalf("retry did not apply saved hosted language settings: %v", err)
 	}
 }
 

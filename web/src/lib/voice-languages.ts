@@ -3,6 +3,7 @@ export interface VoiceLanguage {
   name: string;
   voice: string;
   elevenLabsVoice: string;
+  greeting?: string;
 }
 
 export interface LanguageCatalogItem {
@@ -43,6 +44,61 @@ export interface VoiceLanguageSettings {
   defaultLanguage: string;
   saved: boolean;
   catalog: LanguageCatalogItem[];
+}
+
+export interface HostedLanguageMergeResult {
+  languages: VoiceLanguage[];
+  addedCodes: string[];
+  unsupportedCodes: string[];
+}
+
+export interface HostedLanguagePreset {
+  code: string;
+  elevenLabsVoice?: string;
+}
+
+export function mergeHostedLanguagePresets(
+  languages: VoiceLanguage[],
+  catalog: LanguageCatalogItem[],
+  hostedPresets: HostedLanguagePreset[]
+): HostedLanguageMergeResult {
+  const catalogByCode = new Map(
+    catalog.map((language) => [language.code.trim().toLowerCase(), language])
+  );
+  const existingCodes = new Set(
+    languages.map((language) => language.code.trim().toLowerCase())
+  );
+  const unsupportedCodes = new Set<string>();
+  const addedCodes: string[] = [];
+  const mergedLanguages = [...languages];
+
+  for (const hostedPreset of hostedPresets) {
+    const code = hostedPreset.code.trim().toLowerCase();
+    if (!code) continue;
+
+    const catalogLanguage = catalogByCode.get(code);
+    if (!catalogLanguage) {
+      unsupportedCodes.add(code);
+      continue;
+    }
+    if (existingCodes.has(code)) continue;
+
+    mergedLanguages.push({
+      code: catalogLanguage.code,
+      name: catalogLanguage.name,
+      voice: "",
+      elevenLabsVoice: hostedPreset.elevenLabsVoice?.trim() || "",
+      greeting: "",
+    });
+    existingCodes.add(code);
+    addedCodes.push(code);
+  }
+
+  return {
+    languages: mergedLanguages,
+    addedCodes,
+    unsupportedCodes: [...unsupportedCodes],
+  };
 }
 
 export function missingDefaultProviderVoice(
