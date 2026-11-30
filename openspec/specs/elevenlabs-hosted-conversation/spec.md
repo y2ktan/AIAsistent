@@ -143,3 +143,14 @@ Hosted-agent connection SHALL remain available when application RAG synchronizat
 #### Scenario: A disabled domain does not block token issuance
 - **WHEN** a session requests hosted access while the selected RAG or Agent Skill synchronization domain is disabled
 - **THEN** token issuance and hosted workflow validation proceed normally and do not report the disabled domain as an application synchronization failure
+
+### Requirement: Bounded hosted document synchronization requests
+Hosted Knowledge Base document synchronization SHALL allow each ElevenLabs request to run for up to the operation's remaining deadline, without a shorter generic HTTP-client timeout, and SHALL remain bounded by the overall synchronization deadline.
+
+#### Scenario: Larger document request completes within the synchronization deadline
+- **WHEN** an ElevenLabs document synchronization request takes longer than the generic hosted-request timeout but completes within the synchronization deadline
+- **THEN** the request is allowed to complete and the document continues through synchronization
+
+#### Scenario: Document synchronization exceeds its deadline
+- **WHEN** a document synchronization request does not complete before the overall synchronization deadline
+- **THEN** the document is reported as failed, other documents retain their independent results, and the request is canceled without continuing indefinitely

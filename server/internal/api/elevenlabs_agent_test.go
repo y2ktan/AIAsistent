@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -1104,6 +1105,35 @@ func hostedAgentWithKnowledgeBase(entries string) string {
 	)
 }
 
+func TestHostedDocumentClientAllowsDelayedRequestsWithoutChangingHostedTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+		_, _ = w.Write([]byte(hostedFixture))
+	}))
+	defer upstream.Close()
+	previous := elevenLabsAdminAPIBaseURL
+	elevenLabsAdminAPIBaseURL = upstream.URL
+	defer func() { elevenLabsAdminAPIBaseURL = previous }()
+
+	shortClient := newHostedClientWithTimeout(true, 10*time.Millisecond)
+	var out hostedAgent
+	if err := hostedRequest(context.Background(), shortClient, hostedFixtureKey, "/fixture", &out); err == nil {
+		t.Fatal("ordinary hosted client unexpectedly completed beyond its test timeout")
+	}
+
+	documentClient := newHostedClientWithTimeout(true, 200*time.Millisecond)
+	if err := hostedRequest(context.Background(), documentClient, hostedFixtureKey, "/fixture", &out); err != nil {
+		t.Fatalf("document synchronization request did not complete within its budget: %v", err)
+	}
+	if got := newHostedClient(true).Timeout; got != 10*time.Second {
+		t.Fatalf("ordinary hosted client timeout changed: got %s", got)
+	}
+}
+
 func TestHostedDocumentSyncThresholdAndPreservesDashboardEntries(t *testing.T) {
 	agentResponse := hostedAgentWithKnowledgeBase(
 		`{"id":"dashboard_doc","name":"Dashboard policy","type":"text","usage_mode":"auto"}`,
@@ -1289,6 +1319,92 @@ func TestTargetedHostedDocumentSyncPreservesUnmanagedEntries(t *testing.T) {
 	}
 	if providerCalls.Load() < 4 {
 		t.Fatalf("expected provider read, upload, index and attachment verification calls; got %d", providerCalls.Load())
+	}
+}
+
+func TestHostedDocumentSyncDeadlineReportsFailureAndPreservesSuccessfulState(t *testing.T) {
+	documentRequestStarted := make(chan struct{})
+	releaseDocumentRequest := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/convai/agents/"):
+			_, _ = w.Write([]byte(hostedFixture))
+		case r.Method == http.MethodPatch:
+			_, _ = w.Write([]byte(hostedFixture))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/convai/knowledge-base/text":
+			close(documentRequestStarted)
+			select {
+			case <-r.Context().Done():
+			case <-releaseDocumentRequest:
+			}
+		default:
+			t.Errorf("unexpected provider request: %s %s", r.Method, r.URL.String())
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		select {
+		case <-releaseDocumentRequest:
+		default:
+			close(releaseDocumentRequest)
+		}
+		upstream.Close()
+	}()
+	previous := elevenLabsAdminAPIBaseURL
+	elevenLabsAdminAPIBaseURL = upstream.URL
+	defer func() { elevenLabsAdminAPIBaseURL = previous }()
+
+	store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+	store.agentCfg.Mode = "elevenlabs_agent"
+	successfulText := "Previously synchronized content"
+	successfulHash := sha256.Sum256([]byte(successfulText))
+	seedHostedDocument(store, rag.Document{
+		ID: "doc-already-synced", Title: "Existing policy", ExtractedText: successfulText,
+		ElevenLabsDocID: "kb_existing", ElevenLabsAgentID: "agent_fixture",
+		ElevenLabsSyncedHash: hex.EncodeToString(successfulHash[:]), ElevenLabsSyncStatus: "synced",
+	})
+	seedHostedDocument(store, rag.Document{
+		ID: "doc-deadline", Title: "Delayed policy", ExtractedText: strings.Repeat("delayed ", 100),
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/agent-config/sync", strings.NewReader(`{}`)).WithContext(ctx)
+	request.AddCookie(cookie)
+	request.Header.Set("Origin", "https://aegis.local")
+	request.Header.Set("X-CSRF-Token", "fixture-csrf")
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		router.ServeHTTP(response, request)
+		close(done)
+	}()
+
+	select {
+	case <-documentRequestStarted:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("hosted document request did not start")
+	}
+	deadline := time.AfterFunc(100*time.Millisecond, cancel)
+	defer deadline.Stop()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("hosted synchronization did not stop at the operation deadline")
+	}
+	if response.Code == http.StatusOK || !strings.Contains(response.Body.String(), "Delayed policy") {
+		t.Fatalf("deadline failure was not reported for the affected document: %d %s", response.Code, response.Body.String())
+	}
+
+	failed, err := store.ragStore.GetDocument(context.Background(), "doc-deadline")
+	if err != nil || failed.Status != "ready" || failed.ElevenLabsSyncStatus != "failed" {
+		t.Fatalf("deadline did not persist the affected document failure: doc=%+v err=%v", failed, err)
+	}
+	synced, err := store.ragStore.GetDocument(context.Background(), "doc-already-synced")
+	if err != nil || synced.Status != "ready" || synced.ElevenLabsSyncStatus != "synced" ||
+		synced.ElevenLabsDocID != "kb_existing" || synced.ElevenLabsSyncedHash != hex.EncodeToString(successfulHash[:]) {
+		t.Fatalf("deadline changed the independent successful document state: doc=%+v err=%v", synced, err)
 	}
 }
 

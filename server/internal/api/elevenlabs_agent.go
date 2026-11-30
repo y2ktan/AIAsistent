@@ -172,7 +172,11 @@ func hostedJSONRequest(ctx context.Context, client *http.Client, key, method, pa
 }
 
 func newHostedClient(allowPrivate bool) *http.Client {
-	client := security.NewSafeHTTPClient(allowPrivate, 10*time.Second)
+	return newHostedClientWithTimeout(allowPrivate, 10*time.Second)
+}
+
+func newHostedClientWithTimeout(allowPrivate bool, timeout time.Duration) *http.Client {
+	client := security.NewSafeHTTPClient(allowPrivate, timeout)
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}

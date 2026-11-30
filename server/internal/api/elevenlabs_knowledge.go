@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	hostedRAGMinimumBytes = 500
-	hostedRAGModel        = "e5_mistral_7b_instruct"
+	hostedRAGMinimumBytes      = 500
+	hostedRAGModel             = "e5_mistral_7b_instruct"
+	hostedDocumentSyncTimeout  = 60 * time.Second
+	hostedSyncStateSaveTimeout = 5 * time.Second
 )
 
 func (s *Server) syncHostedDocuments(ctx context.Context, config *AgentConfigRecord) error {
@@ -57,9 +59,9 @@ func (s *Server) syncHostedDocuments(ctx context.Context, config *AgentConfigRec
 	if err != nil {
 		return markReadyFailed(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, hostedDocumentSyncTimeout)
 	defer cancel()
-	client := newHostedClient(s.allowPrivate)
+	client := newHostedClientWithTimeout(s.allowPrivate, hostedDocumentSyncTimeout)
 	agentPath := "/v1/convai/agents/" + url.PathEscape(config.ElevenLabsAgentID)
 	current := &hostedAgent{}
 	if err := hostedRequest(ctx, client, key, agentPath, current); err != nil {
@@ -136,6 +138,13 @@ func (s *Server) syncHostedDocuments(ctx context.Context, config *AgentConfigRec
 		if err := s.saveHostedSyncState(ctx, doc, config.ElevenLabsAgentID, hostedDocID, textHash, status, nil); err != nil {
 			return err
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		if len(syncFailures) > 0 {
+			return fmt.Errorf("Some local documents could not be synchronized: %w", errors.Join(syncFailures...))
+		}
+		return err
 	}
 
 	allDocs, err := s.ragSvc.List(ctx)
@@ -228,9 +237,9 @@ func (s *Server) syncHostedDocument(ctx context.Context, config *AgentConfigReco
 		}
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, hostedDocumentSyncTimeout)
 	defer cancel()
-	client := newHostedClient(s.allowPrivate)
+	client := newHostedClientWithTimeout(s.allowPrivate, hostedDocumentSyncTimeout)
 	agentPath := "/v1/convai/agents/" + url.PathEscape(config.ElevenLabsAgentID)
 	current, err := loadHostedAgent(ctx, client, key, config.ElevenLabsAgentID)
 	if err != nil {
@@ -372,9 +381,17 @@ func (s *Server) saveHostedSyncState(
 	if syncErr != nil {
 		errMessage = security.RedactString(syncErr.Error())
 	}
-	if err := s.ragSvc.UpdateElevenLabsSyncState(
+	err := s.ragSvc.UpdateElevenLabsSyncState(
 		ctx, doc.ID, hostedDocID, contentHash, agentID, status, errMessage,
-	); err != nil {
+	)
+	if err != nil && ctx.Err() != nil {
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostedSyncStateSaveTimeout)
+		defer cancel()
+		err = s.ragSvc.UpdateElevenLabsSyncState(
+			persistCtx, doc.ID, hostedDocID, contentHash, agentID, status, errMessage,
+		)
+	}
+	if err != nil {
 		return errors.New("Could not save local hosted document synchronization status.")
 	}
 	doc.ElevenLabsDocID = hostedDocID
