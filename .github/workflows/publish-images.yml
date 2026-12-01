@@ -46,5 +46,5 @@ jobs:
             --push \
             --tag "ghcr.io/y2ktan/aiasistent-web:${IMAGE_TAG}" \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --file Dockerfile \
+            --file web/Dockerfile \
             web
