@@ -1,0 +1,11 @@
+**
+!server/
+!server/**
+!db/
+!db/migrations/
+!db/migrations/**
+server/.env*
+server/**/.env*
+server/**/*.pem
+server/**/*.key
+server/**/secrets/**

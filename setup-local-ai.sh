@@ -21,6 +21,8 @@ if [ ! -f .env ]; then
   exit 1
 fi
 
+export IMAGE_TAG="${IMAGE_TAG:-local}"
+
 echo "==> Ensuring Ollama is running..."
 if ! curl -fsS "http://127.0.0.1:11434/api/tags" >/dev/null 2>&1; then
   echo "Starting ollama serve in background (listening on 0.0.0.0:11434)..."
@@ -58,11 +60,11 @@ else
 fi
 
 echo "==> Starting Docker Compose stack (app + local STT/TTS)..."
-docker compose -f docker-compose.yml -f docker-compose.local-ai.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml up -d --build
 
 echo "==> Waiting for PostgreSQL to be healthy..."
 for i in $(seq 1 30); do
-  if docker compose -f docker-compose.yml -f docker-compose.local-ai.yml exec -T postgres \
+  if docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml exec -T postgres \
     sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1; then
     break
   fi
@@ -70,7 +72,7 @@ for i in $(seq 1 30); do
 done
 
 echo "==> Configuring pgvector dimension ($EMBED_DIM) and default agent_configs..."
-docker compose -f docker-compose.yml -f docker-compose.local-ai.yml exec -T postgres \
+docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml exec -T postgres \
   sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<SQL
 DO \$\$
 BEGIN
@@ -142,7 +144,7 @@ WARMUP_WAV="$(mktemp -t aegis-warmup).wav"
 printf 'RIFF\xa4\x3e\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x80\x3e\x00\x00' > "$WARMUP_WAV"
 head -c 16000 /dev/zero >> "$WARMUP_WAV"
 for i in $(seq 1 30); do
-  if docker compose -f docker-compose.yml -f docker-compose.local-ai.yml exec -T server \
+  if docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml exec -T server \
       curl -fsS -m 300 -F "model=${STT_MODEL}" -F "file=@-;filename=warmup.wav;type=audio/wav" \
       http://stt:8000/v1/audio/transcriptions < "$WARMUP_WAV" >/dev/null 2>&1; then
     echo "    STT model ready."

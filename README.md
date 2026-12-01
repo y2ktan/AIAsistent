@@ -49,6 +49,7 @@ cp .env.example .env
 | `POSTGRES_USER` | PostgreSQL username (no hardcoded default) |
 | `POSTGRES_PASSWORD` | PostgreSQL password (no hardcoded default) |
 | `POSTGRES_DB` | PostgreSQL database name |
+| `IMAGE_TAG` | Required published version for image-only deployment; use `local` with `docker-compose.build.yml` |
 | `MASTER_ENCRYPTION_KEY` | 32-byte key (64 hex chars or 32-byte base64) used for AES-256-GCM encryption of AI API keys and MCP auth headers |
 | `ADMIN_BOOTSTRAP_TOKEN` | One-time secret token required to register the very first `admin` account when `users` is empty |
 | `SERVER_PORT` | Go backend HTTP port (default `8080`) |
@@ -71,6 +72,138 @@ sudo apt-get install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr
 
 The Docker Compose server image installs these runtime dependencies automatically.
 
+## Publish to GHCR and Deploy on a Hostinger VPS
+
+The publishing workflow builds private `linux/amd64` server and web images when a `v*` version tag is pushed. The root Compose file deploys those images; it does not need the application source tree. The instructions below assume a Hostinger VPS running a supported Ubuntu LTS x86_64 image. In hPanel, choose a currently supported LTS (Ubuntu 26.04 LTS if offered, otherwise Ubuntu 24.04 LTS) and confirm `uname -m` reports `x86_64`.
+
+> **Ubuntu 25.10 is end-of-life.** Do not use it for a new production deployment. If the existing VPS runs 25.10, plan a migration to a supported LTS. Reinstalling the OS in hPanel can erase the VPS disk: take and verify an off-VPS PostgreSQL backup and copy required configuration before reinstalling. Do not assume an in-place upgrade preserves Docker volumes.
+
+### 1. Publish a version
+
+From a workstation with the repository checked out, commit and push the release commit to `main`, then create and push a semantic version tag:
+
+```bash
+git switch main
+git pull --ff-only origin main
+git tag -a v1.0.0 -m "Release v1.0.0"
+git push origin v1.0.0
+```
+
+The `Publish container images` GitHub Actions workflow runs for `v*` tags and publishes:
+
+- `ghcr.io/y2ktan/aiasistent-server:v1.0.0`
+- `ghcr.io/y2ktan/aiasistent-web:v1.0.0`
+
+Wait for the workflow to succeed for both images in the repository's **Actions** tab. In **Packages**, confirm both packages are private and that the deployment GitHub account has read access. The workflow uses its repository-scoped `GITHUB_TOKEN` with `contents: read` and `packages: write`; do not create or store a publishing token on the VPS.
+
+### 2. Prepare Docker on the VPS
+
+Connect to the server using the SSH details in Hostinger hPanel. If Docker Engine and the Compose plugin are not already installed, install them from Docker's official Ubuntu repository:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+  -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc" \
+  | sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io \
+  docker-buildx-plugin docker-compose-plugin
+sudo systemctl enable --now docker
+sudo docker version
+sudo docker compose version
+```
+
+The architecture should be `amd64`. Keep using `sudo docker` consistently below so the registry login and Compose commands use the same Docker credential store.
+
+### 3. Copy deployment files and configure the release
+
+On the workstation (not the VPS), copy only the deployment Compose file; no source checkout is required on the VPS:
+
+```bash
+scp docker-compose.yml YOUR_SSH_USER@YOUR_VPS_IP:~/
+```
+
+On the VPS, create a private deployment directory and `.env` file:
+
+```bash
+mkdir -p ~/aegis-deploy
+chmod 700 ~/aegis-deploy
+mv ~/docker-compose.yml ~/aegis-deploy/
+cd ~/aegis-deploy
+umask 077
+nano .env
+```
+
+Set the environment values in `.env`, using the actual release tag and domain. Generate separate random values for the database password, encryption key, and one-time bootstrap token; never reuse the example placeholders:
+
+```bash
+openssl rand -hex 32
+openssl rand -hex 32
+openssl rand -base64 24
+```
+
+Include the variables from `.env.example`. For production, set `IMAGE_TAG` to the pushed version (for example `v1.0.0`), `WEB_ORIGIN` to the HTTPS site origin, `COOKIE_SECURE=true`, and `ALLOW_PRIVATE_AI_ENDPOINTS=false`. Set `ICE_PUBLIC_IP` to the VPS public IP when needed for WebRTC connectivity. Set `HOSTED_MCP_PROXY_BASE_URL` to the public HTTPS origin if hosted MCP proxy mode will be used. Keep `.env` readable only by the deployment administrator; do not commit or bake it into an image.
+
+### 4. Configure HTTPS and firewall
+
+Point a DNS name (for example `voice.example.com`) at the VPS. Install a TLS reverse proxy on the host (such as [Caddy](https://caddyserver.com/docs/install#debian-ubuntu-raspbian)) and configure it to send normal web traffic to `127.0.0.1:3000` and `/api/v1/hosted-mcp/*` to `127.0.0.1:8080`. Example Caddy site:
+
+```caddyfile
+voice.example.com {
+    handle /api/v1/hosted-mcp/* {
+        reverse_proxy 127.0.0.1:8080
+    }
+    handle {
+        reverse_proxy 127.0.0.1:3000
+    }
+}
+```
+
+Set `WEB_ORIGIN` and (if used) `HOSTED_MCP_PROXY_BASE_URL` to `https://voice.example.com`. In the Hostinger firewall and any host firewall, allow SSH (`22/tcp`, preferably only from your admin IP), HTTPS proxy traffic (`80/tcp` and `443/tcp`), and the configured ICE port (`8443/tcp` and `8443/udp` by default). Compose binds web/server HTTP ports `3000` and `8080` to loopback; do not expose them publicly. Ensure DNS and ports 80/443 are reachable for TLS certificate provisioning.
+
+### 5. Pull and start the private images
+
+Create a GitHub **personal access token (classic)** for the deployment account with only **`read:packages` access** and ensure that account has read access to both private packages. Authenticate on the VPS without putting the token in shell history:
+
+```bash
+read -rsp "GitHub token: " GHCR_TOKEN
+printf '\n'
+printf '%s' "$GHCR_TOKEN" \
+  | sudo docker login ghcr.io --username YOUR_GITHUB_USERNAME --password-stdin
+unset GHCR_TOKEN
+cd ~/aegis-deploy
+sudo docker compose pull
+sudo docker logout ghcr.io
+sudo docker compose up -d --remove-orphans
+sudo docker compose ps
+sudo docker compose logs --tail=100 server web
+```
+
+`docker logout` removes the saved registry login; repeat the read-only login before pulling future private versions. Confirm `server` and `web` are healthy, the initial server startup applied its bundled database migrations, the site loads over HTTPS, and the admin bootstrap completes. The app containers continue to run as their Dockerfile-defined non-root users.
+
+### 6. Upgrade or roll back
+
+Before upgrading, take a database backup and store it off the VPS:
+
+```bash
+cd ~/aegis-deploy
+sudo docker compose exec -T postgres \
+  sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' \
+  > "$HOME/aegis-before-upgrade.sql"
+chmod 600 "$HOME/aegis-before-upgrade.sql"
+```
+
+Change `IMAGE_TAG` in `.env` to the new published version, authenticate to GHCR again, then run `sudo docker compose pull`, `sudo docker compose up -d --remove-orphans`, and `sudo docker logout ghcr.io`. To roll back, set `IMAGE_TAG` to the previous version and repeat those commands. Roll back only to a server version compatible with the database migrations already applied. Do not run `docker compose down -v`; it deletes the persistent PostgreSQL volume.
+
 PDF extraction supports up to 100 pages, a 10-minute processing timeout, and 10 MiB of extracted text. Scanned PDFs use local Tesseract OCR.
 
 For a failed PDF, open **`/admin` → RAG Knowledge**, review the sanitized extraction error, and choose **Replace PDF** on that row. The corrected PDF is processed locally and its source bytes are not retained; invalid replacements leave the failed record unchanged. After it reaches `ready`, hosted synchronization follows the saved application RAG policy.
@@ -82,7 +215,7 @@ Run `./setup-local-ai.sh` to configure the local AI stack. Its default LLM is `q
 ## One-Time Admin Bootstrap Flow
 
 1. Generate strong random secrets for `MASTER_ENCRYPTION_KEY` (`openssl rand -hex 32`) and `ADMIN_BOOTSTRAP_TOKEN` (`openssl rand -base64 24`).
-2. Start the stack with `docker compose up --build`.
+2. Start the local stack with `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
 3. Navigate to `http://localhost:3000/login`. When zero users exist in the database, the UI presents the **Initial Admin Bootstrap** form.
 4. Enter the `ADMIN_BOOTSTRAP_TOKEN`, your admin email, and a strong password (minimum 12 characters).
 5. Once the first admin is created, the bootstrap endpoint permanently disables itself (`409 Conflict` on any subsequent attempt). No default credentials are ever seeded.
@@ -165,16 +298,16 @@ For microphone permission, connection, or playback failures, follow the visible 
 If voice transcription fails while using the local AI stack, restart only the STT and TTS services from the repository root. The local AI Compose file must be included:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.local-ai.yml up -d --force-recreate stt tts
-docker compose -f docker-compose.yml -f docker-compose.local-ai.yml ps
+docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml up -d --force-recreate stt tts
+docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml ps
 ```
 
 This recreates STT and TTS without stopping the web app, backend, or database. If either service is not running, inspect its logs:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.local-ai.yml logs --tail=100 stt tts
+docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml logs --tail=100 stt tts
 ```
 build and re-run
 ```bash
- docker compose -f docker-compose.yml -f docker-compose.local-ai.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml up -d --build
 ```

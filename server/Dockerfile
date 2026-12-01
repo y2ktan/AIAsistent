@@ -7,10 +7,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY go.mod ./
+COPY server/go.mod server/go.sum ./
 RUN go mod download
 
-COPY . .
+COPY server/ ./
 RUN CGO_ENABLED=0 GOOS=linux go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/aegis-server ./cmd/server
 
 FROM debian:bookworm-slim AS runner
@@ -29,6 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY --from=builder /out/aegis-server /app/aegis-server
+COPY db/migrations /app/migrations
 
 RUN chown -R appuser:appgroup /app
 

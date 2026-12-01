@@ -1,0 +1,50 @@
+name: Publish container images
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@f9e715a95fcd1f9253f77dd28f11e88d2d6460c7
+
+      - name: Verify Buildx
+        run: docker buildx inspect --bootstrap
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USERNAME: ${{ github.actor }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GHCR_USERNAME" --password-stdin
+
+      - name: Build and publish server image
+        env:
+          IMAGE_TAG: ${{ github.ref_name }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --push \
+            --tag "ghcr.io/y2ktan/aiasistent-server:${IMAGE_TAG}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --file server/Dockerfile \
+            .
+
+      - name: Build and publish web image
+        env:
+          IMAGE_TAG: ${{ github.ref_name }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --push \
+            --tag "ghcr.io/y2ktan/aiasistent-web:${IMAGE_TAG}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --file Dockerfile \
+            web

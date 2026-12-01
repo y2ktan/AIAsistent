@@ -9,7 +9,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./db/migrations:/migrations:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -19,9 +18,7 @@ services:
       - internal
 
   server:
-    build:
-      context: ./server
-      dockerfile: Dockerfile
+    image: ghcr.io/y2ktan/aiasistent-server:${IMAGE_TAG:?IMAGE_TAG is required}
     restart: unless-stopped
     depends_on:
       postgres:
@@ -39,10 +36,8 @@ services:
       ICE_UDP_MUX_PORT: ${ICE_UDP_MUX_PORT:-8443}
       ICE_PUBLIC_IP: ${ICE_PUBLIC_IP:-}
       STUN_URLS: ${STUN_URLS:-stun:stun.l.google.com:19302}
-    volumes:
-      - ./db/migrations:/app/migrations:ro
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
       - "${ICE_UDP_MUX_PORT:-8443}:${ICE_UDP_MUX_PORT:-8443}/udp"
       - "${ICE_UDP_MUX_PORT:-8443}:${ICE_UDP_MUX_PORT:-8443}/tcp"
     security_opt:
@@ -59,9 +54,7 @@ services:
       - external
 
   web:
-    build:
-      context: ./web
-      dockerfile: Dockerfile
+    image: ghcr.io/y2ktan/aiasistent-web:${IMAGE_TAG:?IMAGE_TAG is required}
     restart: unless-stopped
     depends_on:
       server:
@@ -71,7 +64,7 @@ services:
       BACKEND_INTERNAL_URL: ${BACKEND_INTERNAL_URL:-http://server:8080}
       NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-Aegis Voice}
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     security_opt:
       - no-new-privileges:true
     cap_drop:
