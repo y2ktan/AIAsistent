@@ -6,7 +6,7 @@
 
 ## 2. Publish versioned GHCR images
 
-- [ ] 2.1 Add a GitHub Actions workflow triggered only by `v*` tags that builds and publishes the server and web images to their private GHCR packages for `linux/amd64`, granting only `contents: read` and `packages: write`; verify workflow syntax and confirm a test release tag publishes both images with the requested platform and version tag.
+- [x] 2.1 Add a GitHub Actions workflow triggered only by `v*` tags that builds and publishes the server and web images to their private GHCR packages for `linux/amd64`, granting only `contents: read` and `packages: write`; verify workflow syntax and confirm a test release tag publishes both images with the requested platform and version tag.
 
 ## 3. Deploy from images with Compose
 
