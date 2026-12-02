@@ -8,8 +8,10 @@ The current Compose stack builds the application from a source checkout and bind
 
 - Add a GitHub Actions workflow that publishes the Go server and Next.js web images to private GHCR packages on version-tag pushes.
 - Build and publish Linux AMD64 images with least-privilege workflow permissions and reproducible version tags.
+- Add operator scripts to build AMD64 images locally, publish the built tags to GHCR, and remotely stage a canary release over SSH.
 - Include database migrations in the server image and update Compose to pull the versioned images without source bind mounts.
-- Document VPS prerequisites, GHCR read-only authentication, environment configuration, and pull/start commands.
+- Have the remote upgrade flow request a protected database backup, restore an isolated canary database, and offer alternate ports or a subdomain without replacing production.
+- Document VPS prerequisites, GHCR authentication, environment configuration, and publish/deploy/rollback commands.
 - Preserve the existing non-root container users and runtime hardening.
 
 ## Capabilities
@@ -24,6 +26,7 @@ None.
 ## Impact
 
 - `.github/workflows/` for the version-tag publishing workflow.
-- `server/Dockerfile`, root `.dockerignore`, and Compose files for migration packaging, safe build context, and image-based deployment.
-- README deployment instructions and the environment example for VPS configuration.
+- `scripts/` for AMD64 build, GHCR publish, and SSH canary-upgrade tools.
+- `server/Dockerfile`, root `.dockerignore`, and Compose files for migration packaging, safe build context, image-based deployment, and configurable loopback host ports.
+- README deployment instructions and the environment example for VPS configuration and script usage.
 - GitHub Actions permissions and GHCR package access; no application API or database schema changes.

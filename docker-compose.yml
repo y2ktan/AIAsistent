@@ -37,9 +37,9 @@ services:
       ICE_PUBLIC_IP: ${ICE_PUBLIC_IP:-}
       STUN_URLS: ${STUN_URLS:-stun:stun.l.google.com:19302}
     ports:
-      - "127.0.0.1:8080:8080"
-      - "${ICE_UDP_MUX_PORT:-8443}:${ICE_UDP_MUX_PORT:-8443}/udp"
-      - "${ICE_UDP_MUX_PORT:-8443}:${ICE_UDP_MUX_PORT:-8443}/tcp"
+      - "127.0.0.1:${SERVER_HOST_PORT:-8080}:8080"
+      - "${ICE_BIND_IP:-0.0.0.0}:${ICE_UDP_MUX_PORT:-8443}:${ICE_UDP_MUX_PORT:-8443}/udp"
+      - "${ICE_BIND_IP:-0.0.0.0}:${ICE_UDP_MUX_PORT:-8443}:${ICE_UDP_MUX_PORT:-8443}/tcp"
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -64,7 +64,7 @@ services:
       BACKEND_INTERNAL_URL: ${BACKEND_INTERNAL_URL:-http://server:8080}
       NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-Aegis Voice}
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${WEB_HOST_PORT:-3000}:3000"
     security_opt:
       - no-new-privileges:true
     cap_drop:

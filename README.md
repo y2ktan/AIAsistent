@@ -53,11 +53,14 @@ cp .env.example .env
 | `MASTER_ENCRYPTION_KEY` | 32-byte key (64 hex chars or 32-byte base64) used for AES-256-GCM encryption of AI API keys and MCP auth headers |
 | `ADMIN_BOOTSTRAP_TOKEN` | One-time secret token required to register the very first `admin` account when `users` is empty |
 | `SERVER_PORT` | Go backend HTTP port (default `8080`) |
+| `SERVER_HOST_PORT` | Loopback host port for the Go backend (default `8080`) |
+| `WEB_HOST_PORT` | Loopback host port for the web app (default `3000`) |
 | `WEB_ORIGIN` | Allowed browser origin for CSRF `Origin` verification (default `http://localhost:3000`) |
 | `HOSTED_MCP_PROXY_BASE_URL` | Optional public HTTPS origin routed directly to the Go backend's `/api/v1/hosted-mcp/{id}` endpoint; required for hosted MCP proxy mode, never inferred from browser headers or `WEB_ORIGIN` |
 | `COOKIE_SECURE` | Set `true` in HTTPS production environments (`false` only for local HTTP dev) |
 | `ALLOW_PRIVATE_AI_ENDPOINTS` | Set `false` in production to block SSRF to RFC1918/loopback/metadata IPs; set `true` only for local self-hosted AI/MCP endpoints |
 | `ICE_UDP_MUX_PORT` | Single deterministic UDP/TCP port for Pion WebRTC ICE muxing (default `8443`) |
+| `ICE_BIND_IP` | Host address for the ICE TCP/UDP port (default `0.0.0.0`) |
 | `ICE_PUBLIC_IP` | Optional public IPv4/IPv6 advertised in ICE candidates when behind NAT |
 | `STUN_URLS` | Comma-separated STUN server URLs (default `stun:stun.l.google.com:19302`) |
 | `BACKEND_INTERNAL_URL` | Internal URL used by Next.js BFF to reach the Go backend (default `http://server:8080`) |
@@ -80,7 +83,7 @@ The publishing workflow builds private `linux/amd64` server and web images when 
 
 ### 1. Publish a version
 
-From a workstation with the repository checked out, commit and push the release commit to `main`, then create and push a semantic version tag:
+The recommended publisher builds both `linux/amd64` images in GitHub Actions when a semantic version tag is pushed. From a workstation with the repository checked out, commit and push the release commit to `main`, then create and push a semantic version tag:
 
 ```bash
 git switch main
@@ -95,6 +98,15 @@ The `Publish container images` GitHub Actions workflow runs for `v*` tags and pu
 - `ghcr.io/y2ktan/aiasistent-web:v1.0.0`
 
 Wait for the workflow to succeed for both images in the repository's **Actions** tab. In **Packages**, confirm both packages are private and that the deployment GitHub account has read access. The workflow uses its repository-scoped `GITHUB_TOKEN` with `contents: read` and `packages: write`; do not create or store a publishing token on the VPS.
+
+For a manual workstation build/publish instead, use the separate scripts and do not also publish the same version tag through Actions:
+
+```bash
+./scripts/build-amd64.sh v1.0.0
+./scripts/publish-ghcr.sh v1.0.0
+```
+
+The publisher prompts for a GitHub username and a token with `write:packages`; it uses a temporary Docker credential directory and removes it when finished. Do not pass the token as a command argument or commit it.
 
 ### 2. Prepare Docker on the VPS
 
@@ -190,19 +202,35 @@ sudo docker compose logs --tail=100 server web
 
 `docker logout` removes the saved registry login; repeat the read-only login before pulling future private versions. Confirm `server` and `web` are healthy, the initial server startup applied its bundled database migrations, the site loads over HTTPS, and the admin bootstrap completes. The app containers continue to run as their Dockerfile-defined non-root users.
 
-### 6. Upgrade or roll back
+### 6. Stage and verify a canary upgrade
 
-Before upgrading, take a database backup and store it off the VPS:
+The SSH upgrade script runs from the workstation repository checkout. It copies the canary Compose file and script to `~/aegis-deploy` on the VPS; it does not overwrite the production Compose file or copy application source or the workstation's `.env`. The existing production `.env` and Compose deployment must already be in that directory. The SSH account needs Docker access (directly or through `sudo`) and permission to read the private packages.
 
 ```bash
-cd ~/aegis-deploy
-sudo docker compose exec -T postgres \
-  sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' \
-  > "$HOME/aegis-before-upgrade.sql"
-chmod 600 "$HOME/aegis-before-upgrade.sql"
+VPS_SSH_TARGET=YOUR_SSH_USER@YOUR_VPS_IP ./scripts/upgrade.sh
 ```
 
-Change `IMAGE_TAG` in `.env` to the new published version, authenticate to GHCR again, then run `sudo docker compose pull`, `sudo docker compose up -d --remove-orphans`, and `sudo docker logout ghcr.io`. To roll back, set `IMAGE_TAG` to the previous version and repeat those commands. Roll back only to a server version compatible with the database migrations already applied. Do not run `docker compose down -v`; it deletes the persistent PostgreSQL volume.
+The remote script asks for the published version, distinct loopback API/web ports, an ICE port, and optionally a canary hostname. It then requires confirmation before creating a mode-0600 PostgreSQL custom-format backup under `~/aegis-deploy/backups/`. It prompts for a GitHub username and a temporary `read:packages` token to pull the private images. If you decline or any backup, restore, pull, or health check fails, production stays running; any completed backup and partial canary resources are retained for inspection.
+
+The canary uses a separate Compose project, database name, and PostgreSQL volume restored from the backup. Its defaults are API `127.0.0.1:18080`, web `127.0.0.1:13000`, and ICE `18443/tcp+udp`; the script rejects ports that match the corresponding production ports. No production proxy, DNS, services, or volumes are changed. Without a hostname, test locally with an SSH tunnel, for example:
+
+```bash
+ssh -L 13000:127.0.0.1:13000 -L 18080:127.0.0.1:18080 YOUR_SSH_USER@YOUR_VPS_IP
+```
+
+For browser testing on a canary subdomain, point a separate test DNS name at the VPS and manually configure TLS/reverse-proxy routes to the canary ports printed by the script (web traffic to the selected web port and `/api/v1/hosted-mcp/*` to the selected API port). Configure the matching ICE TCP/UDP port in the firewall if testing WebRTC. Do not replace the production proxy route until you have reviewed the canary and separately planned a production deployment.
+
+After review, stop the canary containers only when no longer needed, using the printed deployment directory and Compose project name:
+
+```bash
+sudo docker compose \
+  --env-file "CANARY_DIRECTORY/.env" \
+  -p "CANARY_PROJECT" \
+  -f ~/aegis-deploy/canary-compose.yml \
+  down
+```
+
+Replace `CANARY_DIRECTORY` with the full canary directory path printed by the script (without its trailing slash), and `CANARY_PROJECT` with the printed Compose project name. Do not use `docker compose down -v`: the canary database volume and timestamped backup are deliberately preserved. Production promotion and rollback remain separate operator actions; back up production first and only roll back to a server version compatible with migrations already applied.
 
 PDF extraction supports up to 100 pages, a 10-minute processing timeout, and 10 MiB of extracted text. Scanned PDFs use local Tesseract OCR.
 

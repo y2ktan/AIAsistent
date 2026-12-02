@@ -34,3 +34,18 @@ Private application images SHALL be published and pulled using credentials scope
 #### Scenario: VPS pulls private images
 - **WHEN** the VPS pulls an application image from GHCR
 - **THEN** it authenticates with read-only package access and can deploy without a source checkout or registry write credentials
+
+### Requirement: Operator-driven staged image upgrades
+The deployment tooling SHALL support building and publishing a selected AMD64 image version and staging it remotely without replacing the active production deployment.
+
+#### Scenario: Operator builds and publishes a release
+- **WHEN** an operator selects a version tag and runs the build and publish scripts
+- **THEN** both application images are built for `linux/amd64` and pushed to their private GHCR packages under that tag
+
+#### Scenario: Operator stages a canary deployment
+- **WHEN** an operator runs the SSH upgrade script and confirms a backup
+- **THEN** the script creates a protected database backup, restores it into an isolated canary database, pulls the selected images, and starts the canary on operator-selected alternate ports or a subdomain while the production deployment remains unchanged
+
+#### Scenario: Operator declines backup or canary staging fails
+- **WHEN** the operator declines the required backup or the backup, restore, image pull, or canary health check fails
+- **THEN** the script stops without changing production services or deleting production data, and reports the failure and location of any completed backup
