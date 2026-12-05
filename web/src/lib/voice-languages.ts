@@ -49,6 +49,7 @@ export interface VoiceLanguageSettings {
 export interface HostedLanguageMergeResult {
   languages: VoiceLanguage[];
   addedCodes: string[];
+  updatedCodes: string[];
   unsupportedCodes: string[];
 }
 
@@ -65,11 +66,13 @@ export function mergeHostedLanguagePresets(
   const catalogByCode = new Map(
     catalog.map((language) => [language.code.trim().toLowerCase(), language])
   );
-  const existingCodes = new Set(
-    languages.map((language) => language.code.trim().toLowerCase())
+  const existingIndices = new Map(
+    languages.map((language, index) => [language.code.trim().toLowerCase(), index])
   );
+  const processedCodes = new Set<string>();
   const unsupportedCodes = new Set<string>();
   const addedCodes: string[] = [];
+  const updatedCodes: string[] = [];
   const mergedLanguages = [...languages];
 
   for (const hostedPreset of hostedPresets) {
@@ -81,22 +84,35 @@ export function mergeHostedLanguagePresets(
       unsupportedCodes.add(code);
       continue;
     }
-    if (existingCodes.has(code)) continue;
+    if (processedCodes.has(code)) continue;
+    processedCodes.add(code);
+
+    const elevenLabsVoice = hostedPreset.elevenLabsVoice?.trim() || "";
+    const existingIndex = existingIndices.get(code);
+    if (existingIndex !== undefined) {
+      const existing = mergedLanguages[existingIndex];
+      if (elevenLabsVoice && existing.elevenLabsVoice.trim() !== elevenLabsVoice) {
+        mergedLanguages[existingIndex] = { ...existing, elevenLabsVoice };
+        updatedCodes.push(existing.code);
+      }
+      continue;
+    }
 
     mergedLanguages.push({
       code: catalogLanguage.code,
       name: catalogLanguage.name,
       voice: "",
-      elevenLabsVoice: hostedPreset.elevenLabsVoice?.trim() || "",
+      elevenLabsVoice,
       greeting: "",
     });
-    existingCodes.add(code);
+    existingIndices.set(code, mergedLanguages.length - 1);
     addedCodes.push(code);
   }
 
   return {
     languages: mergedLanguages,
     addedCodes,
+    updatedCodes,
     unsupportedCodes: [...unsupportedCodes],
   };
 }

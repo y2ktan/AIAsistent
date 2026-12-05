@@ -36,7 +36,7 @@ describe("voice-languages helpers", () => {
     expect(addLanguage(added, catalog, "ja")).toEqual(added);
   });
 
-  it("merges only recognized hosted languages without changing local rows", () => {
+  it("imports hosted voices while preserving local provider voices and greetings", () => {
     const initial: VoiceLanguage[] = [
       {
         code: "en",
@@ -57,6 +57,7 @@ describe("voice-languages helpers", () => {
     const result = mergeHostedLanguagePresets(initial, catalog, [
       { code: " ja ", elevenLabsVoice: " voice-ja " },
       { code: "zh", elevenLabsVoice: "remote-zh" },
+      { code: "en" },
       { code: "JA", elevenLabsVoice: "duplicate-ja" },
       { code: "fr" },
       { code: "fr" },
@@ -64,7 +65,8 @@ describe("voice-languages helpers", () => {
     ]);
 
     expect(result.languages).toEqual([
-      ...initial,
+      initial[0],
+      { ...initial[1], elevenLabsVoice: "remote-zh" },
       {
         code: "ja",
         name: "Japanese",
@@ -74,6 +76,7 @@ describe("voice-languages helpers", () => {
       },
     ]);
     expect(result.addedCodes).toEqual(["ja"]);
+    expect(result.updatedCodes).toEqual(["zh"]);
     expect(result.unsupportedCodes).toEqual(["fr"]);
     expect(initial).toHaveLength(2);
   });

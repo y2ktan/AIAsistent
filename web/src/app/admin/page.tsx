@@ -346,6 +346,8 @@ export default function AdminPage() {
     ttsVoiceDiscovery.voiceOptions?.length
       ? ttsVoiceDiscovery.voiceOptions
       : ELEVENLABS_CATALOG_VOICES;
+  const usesElevenLabsLanguageVoices =
+    cfg.mode === "elevenlabs_agent" || cfg.speechProvider === "elevenlabs";
   const elevenLabsModelOptions =
     ttsVoiceDiscovery.modelOptions?.length
       ? ttsVoiceDiscovery.modelOptions
@@ -776,15 +778,28 @@ export default function AdminPage() {
       const addedNames = result.addedCodes.map(
         (code) => current.catalog.find((language) => language.code === code)?.name || code
       );
-      const addedMessage = addedNames.length
-        ? `Added ${addedNames.join(", ")} to the editor. Review and save to keep these changes.`
-        : "No new recognized hosted languages to add.";
+      const updatedNames = result.updatedCodes.map(
+        (code) => current.catalog.find((language) => language.code === code)?.name || code
+      );
+      const messages = [
+        addedNames.length
+          ? `Added ${addedNames.join(", ")} to the editor.`
+          : "",
+        updatedNames.length
+          ? `Updated ElevenLabs voices for ${updatedNames.join(", ")}.`
+          : "",
+      ].filter(Boolean);
+      if (messages.length === 0) {
+        messages.push("No hosted languages or voice assignments needed updating.");
+      } else {
+        messages.push("Review and save to keep these changes.");
+      }
       const unsupportedMessage = result.unsupportedCodes.length
         ? ` Unsupported hosted preset codes skipped: ${result.unsupportedCodes.join(", ")}.`
         : "";
       setNotice({
         type: result.unsupportedCodes.length ? "err" : "ok",
-        text: `${addedMessage}${unsupportedMessage}`,
+        text: `${messages.join(" ")}${unsupportedMessage}`,
       });
     } catch (err) {
       setNotice({
@@ -1708,7 +1723,7 @@ export default function AdminPage() {
                     </div>
 
                     <div className="flex-1 min-w-[180px]">
-                      {cfg.speechProvider === "local" ? (
+                      {!usesElevenLabsLanguageVoices ? (
                         <>
                           <p className="mb-1 text-[11px] uppercase text-slate-500">Existing provider voice</p>
                           {ttsVoiceDiscovery.supported && ttsVoiceDiscovery.voices.length > 0 ? (

@@ -565,20 +565,27 @@ describe("admin form autofill settings", () => {
     expect(mcpMocks.hostedSyncCalls).toBe(1);
   });
 
-  it("imports hosted languages into the editable draft without overwriting local settings", async () => {
+  it("imports hosted voices into the draft in hosted mode while preserving local settings", async () => {
     mcpMocks.agentConfig = {
       mode: "elevenlabs_agent",
       elevenLabsAgentId: "agent_fixture",
-      speechProvider: "elevenlabs",
+      speechProvider: "local",
     };
     mcpMocks.voiceLanguageSettings = {
       languages: [
         {
           code: "en",
           name: "English",
-          voice: "local-en",
-          elevenLabsVoice: "saved-en",
+          voice: "alloy",
+          elevenLabsVoice: "",
           greeting: "Saved greeting",
+        },
+        {
+          code: "zh",
+          name: "Mandarin Chinese",
+          voice: "local-zh",
+          elevenLabsVoice: "",
+          greeting: "Saved Chinese greeting",
         },
       ],
       defaultLanguage: "en",
@@ -593,6 +600,7 @@ describe("admin form autofill settings", () => {
       { code: "ms", elevenLabsVoice: "ashraf-voice" },
       { code: "unknown" },
       { code: "zh", elevenLabsVoice: "jessica-voice" },
+      { code: "en", elevenLabsVoice: "english-hosted-voice" },
       { code: "ms", elevenLabsVoice: "duplicate-ms" },
     ];
     container = document.createElement("div");
@@ -627,20 +635,25 @@ describe("admin form autofill settings", () => {
     expect(container.querySelector<HTMLSelectElement>(
       '[aria-label="ElevenLabs voice for Malay"]'
     )?.value).toBe("ashraf-voice");
+    expect(container.querySelector<HTMLSelectElement>(
+      '[aria-label="ElevenLabs voice for English"]'
+    )?.value).toBe("english-hosted-voice");
+    expect(container.querySelector<HTMLSelectElement>(
+      '[aria-label="ElevenLabs voice for Mandarin Chinese"]'
+    )?.value).toBe("jessica-voice");
+    expect(container.querySelector('[aria-label="Voice for English"]')).toBeNull();
     expect(container.querySelector<HTMLTextAreaElement>(
       '[aria-label="Opening greeting for Malay"]'
     )?.value).toBe("");
     expect(container.querySelector<HTMLTextAreaElement>(
       '[aria-label="Opening greeting for English"]'
     )?.value).toBe("Unsaved greeting");
-    expect(container.querySelector<HTMLSelectElement>(
-      '[aria-label="ElevenLabs voice for English"]'
-    )?.value).toBe("saved-en");
     expect(container.querySelector<HTMLInputElement>(
       'input[name="defaultVoiceLanguage"]:checked'
     )).not.toBeNull();
     expect(mcpMocks.voiceLanguageSaves).toHaveLength(0);
     expect(container.textContent).toContain("Added Malay");
+    expect(container.textContent).toContain("Updated ElevenLabs voices for Mandarin Chinese, English.");
     expect(container.textContent).toContain("Unsupported hosted preset codes skipped: unknown");
 
     const saveButton = Array.from(container.querySelectorAll("button")).find((button) =>
@@ -653,20 +666,20 @@ describe("admin form autofill settings", () => {
       languages: [
         {
           code: "en",
-          voice: "local-en",
-          elevenLabsVoice: "saved-en",
+          voice: "alloy",
+          elevenLabsVoice: "english-hosted-voice",
           greeting: "Unsaved greeting",
+        },
+        {
+          code: "zh",
+          voice: "local-zh",
+          elevenLabsVoice: "jessica-voice",
+          greeting: "Saved Chinese greeting",
         },
         {
           code: "ms",
           voice: "",
           elevenLabsVoice: "ashraf-voice",
-          greeting: "",
-        },
-        {
-          code: "zh",
-          voice: "",
-          elevenLabsVoice: "jessica-voice",
           greeting: "",
         },
       ],
@@ -695,7 +708,7 @@ describe("admin form autofill settings", () => {
     );
     await act(async () => syncButton?.click());
 
-    expect(container.textContent).toContain("No new recognized hosted languages to add.");
+    expect(container.textContent).toContain("No hosted languages or voice assignments needed updating.");
     expect(mcpMocks.voiceLanguageSaves).toHaveLength(0);
   });
 
