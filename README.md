@@ -49,7 +49,7 @@ cp .env.example .env
 | `POSTGRES_USER` | PostgreSQL username (no hardcoded default) |
 | `POSTGRES_PASSWORD` | PostgreSQL password (no hardcoded default) |
 | `POSTGRES_DB` | PostgreSQL database name |
-| `IMAGE_TAG` | Required published version for image-only deployment; use `local` with `docker-compose.build.yml` |
+| `IMAGE_TAG` | Required image version; use a published version tag on a VPS and `local` only with the local build override |
 | `MASTER_ENCRYPTION_KEY` | 32-byte key (64 hex chars or 32-byte base64) used for AES-256-GCM encryption of AI API keys and MCP auth headers |
 | `ADMIN_BOOTSTRAP_TOKEN` | One-time secret token required to register the very first `admin` account when `users` is empty |
 | `SERVER_PORT` | Go backend HTTP port (default `8080`) |
@@ -138,20 +138,27 @@ The architecture should be `amd64`. Keep using `sudo docker` consistently below 
 
 ### 3. Copy deployment files and configure the release
 
-On the workstation (not the VPS), copy only the deployment Compose file; no source checkout is required on the VPS:
+The VPS needs the production Compose file and its own `.env`; pulling images by itself does not configure or start the application. No application source checkout is required on the VPS.
 
-```bash
-scp docker-compose.yml YOUR_SSH_USER@YOUR_VPS_IP:~/
-```
-
-On the VPS, create a private deployment directory and `.env` file:
+On the VPS, create a private deployment directory:
 
 ```bash
 mkdir -p ~/aegis-deploy
 chmod 700 ~/aegis-deploy
-mv ~/docker-compose.yml ~/aegis-deploy/
+```
+
+From the repository root on the workstation (not in the VPS console), copy the production Compose file and the example environment template:
+
+```bash
+scp docker-compose.yml .env.example YOUR_SSH_USER@YOUR_VPS_IP:~/aegis-deploy/
+```
+
+On the VPS, create the private `.env` from the template and edit it:
+
+```bash
 cd ~/aegis-deploy
-umask 077
+cp .env.example .env
+chmod 600 .env
 nano .env
 ```
 
@@ -163,7 +170,7 @@ openssl rand -hex 32
 openssl rand -base64 24
 ```
 
-Include the variables from `.env.example`. For production, set `IMAGE_TAG` to the pushed version (for example `v1.0.0`), `WEB_ORIGIN` to the HTTPS site origin, `COOKIE_SECURE=true`, and `ALLOW_PRIVATE_AI_ENDPOINTS=false`. Set `ICE_PUBLIC_IP` to the VPS public IP when needed for WebRTC connectivity. Set `HOSTED_MCP_PROXY_BASE_URL` to the public HTTPS origin if hosted MCP proxy mode will be used. Keep `.env` readable only by the deployment administrator; do not commit or bake it into an image.
+Include the variables from `.env.example`. For production, set `IMAGE_TAG` to the exact version tag whose GHCR publish workflow succeeded (for example, `v1.1.0`), `WEB_ORIGIN` to the HTTPS site origin, `COOKIE_SECURE=true`, and `ALLOW_PRIVATE_AI_ENDPOINTS=false`. Do not leave `IMAGE_TAG=local`: that tag is for local source builds and is not published to GHCR. Set `ICE_PUBLIC_IP` to the VPS public IP when needed for WebRTC connectivity. Set `HOSTED_MCP_PROXY_BASE_URL` to the public HTTPS origin if hosted MCP proxy mode will be used. Keep `.env` readable only by the deployment administrator; do not commit or bake it into an image.
 
 ### 4. Configure HTTPS and firewall
 
@@ -193,6 +200,7 @@ printf '%s' "$GHCR_TOKEN" \
   | sudo docker login ghcr.io --username YOUR_GITHUB_USERNAME --password-stdin
 unset GHCR_TOKEN
 cd ~/aegis-deploy
+sudo docker compose config --images
 sudo docker compose pull
 sudo docker logout ghcr.io
 sudo docker compose up -d --remove-orphans
@@ -200,7 +208,7 @@ sudo docker compose ps
 sudo docker compose logs --tail=100 server web
 ```
 
-`docker logout` removes the saved registry login; repeat the read-only login before pulling future private versions. Confirm `server` and `web` are healthy, the initial server startup applied its bundled database migrations, the site loads over HTTPS, and the admin bootstrap completes. The app containers continue to run as their Dockerfile-defined non-root users.
+Run the Compose commands from `~/aegis-deploy`, where both `docker-compose.yml` and `.env` are located. If Compose reports `no configuration file provided`, change to that directory or pass `-f /path/to/docker-compose.yml`. `docker compose config --images` should show the server and web images with the selected published tag, not `:local`. `docker logout` removes the saved registry login; repeat the read-only login before pulling future private versions. Confirm `server` and `web` are healthy, the initial server startup applied its bundled database migrations, the site loads over HTTPS, and the admin bootstrap completes. The app containers continue to run as their Dockerfile-defined non-root users.
 
 ### 6. Stage and verify a canary upgrade
 
@@ -335,7 +343,17 @@ This recreates STT and TTS without stopping the web app, backend, or database. I
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml logs --tail=100 stt tts
 ```
-build and re-run
+# build and re-run
+```bash
+docker compose \
+  -f docker-compose.yml \
+  -f docker-compose.build.yml \
+  -f docker-compose.local-ai.yml \
+  up -d --build
+
+```
+
+# full build and run
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.local-ai.yml up -d --build
 ```

@@ -24,6 +24,7 @@ type hostedLanguageExpectation struct {
 type hostedLanguagePresetInfo struct {
 	Code            string `json:"code"`
 	ElevenLabsVoice string `json:"elevenLabsVoice,omitempty"`
+	Greeting        string `json:"greeting,omitempty"`
 }
 
 func hostedLanguagePresetInfos(hosted *hostedAgent) []hostedLanguagePresetInfo {
@@ -37,6 +38,11 @@ func hostedLanguagePresetInfos(hosted *hostedAgent) []hostedLanguagePresetInfo {
 		if err == nil {
 			overrides, err := decodeJSONObject(preset["overrides"])
 			if err == nil {
+				agentOverrides, err := decodeJSONObject(overrides["agent"])
+				if err == nil {
+					_ = json.Unmarshal(agentOverrides["first_message"], &info.Greeting)
+					info.Greeting = strings.TrimSpace(info.Greeting)
+				}
 				tts, err := decodeJSONObject(overrides["tts"])
 				if err == nil {
 					_ = json.Unmarshal(tts["voice_id"], &info.ElevenLabsVoice)
@@ -45,6 +51,39 @@ func hostedLanguagePresetInfos(hosted *hostedAgent) []hostedLanguagePresetInfo {
 			}
 		}
 		presets = append(presets, info)
+	}
+	if hosted.Conversation.Agent != nil {
+		code := strings.TrimSpace(hosted.Conversation.Agent.Language)
+		if code != "" {
+			greeting := strings.TrimSpace(hosted.Conversation.Agent.FirstMessage)
+			tts, err := decodeJSONObject(hosted.Conversation.TTS)
+			voiceID := ""
+			if err == nil {
+				_ = json.Unmarshal(tts["voice_id"], &voiceID)
+				voiceID = strings.TrimSpace(voiceID)
+			}
+			matchedPrimaryLanguage := false
+			for i := range presets {
+				if !strings.EqualFold(strings.TrimSpace(presets[i].Code), code) {
+					continue
+				}
+				matchedPrimaryLanguage = true
+				if greeting != "" {
+					presets[i].Greeting = greeting
+				}
+				if presets[i].ElevenLabsVoice == "" {
+					presets[i].ElevenLabsVoice = voiceID
+				}
+				break
+			}
+			if !matchedPrimaryLanguage {
+				presets = append(presets, hostedLanguagePresetInfo{
+					Code:            code,
+					ElevenLabsVoice: voiceID,
+					Greeting:        greeting,
+				})
+			}
+		}
 	}
 	sort.Slice(presets, func(i, j int) bool {
 		left, right := strings.ToLower(presets[i].Code), strings.ToLower(presets[j].Code)

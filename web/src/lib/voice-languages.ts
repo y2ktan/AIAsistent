@@ -49,13 +49,15 @@ export interface VoiceLanguageSettings {
 export interface HostedLanguageMergeResult {
   languages: VoiceLanguage[];
   addedCodes: string[];
-  updatedCodes: string[];
+  updatedVoiceCodes: string[];
+  updatedGreetingCodes: string[];
   unsupportedCodes: string[];
 }
 
 export interface HostedLanguagePreset {
   code: string;
   elevenLabsVoice?: string;
+  greeting?: string;
 }
 
 export function mergeHostedLanguagePresets(
@@ -72,7 +74,8 @@ export function mergeHostedLanguagePresets(
   const processedCodes = new Set<string>();
   const unsupportedCodes = new Set<string>();
   const addedCodes: string[] = [];
-  const updatedCodes: string[] = [];
+  const updatedVoiceCodes: string[] = [];
+  const updatedGreetingCodes: string[] = [];
   const mergedLanguages = [...languages];
 
   for (const hostedPreset of hostedPresets) {
@@ -88,12 +91,21 @@ export function mergeHostedLanguagePresets(
     processedCodes.add(code);
 
     const elevenLabsVoice = hostedPreset.elevenLabsVoice?.trim() || "";
+    const greeting = hostedPreset.greeting?.trim() || "";
     const existingIndex = existingIndices.get(code);
     if (existingIndex !== undefined) {
       const existing = mergedLanguages[existingIndex];
+      const updates: Partial<VoiceLanguage> = {};
       if (elevenLabsVoice && existing.elevenLabsVoice.trim() !== elevenLabsVoice) {
-        mergedLanguages[existingIndex] = { ...existing, elevenLabsVoice };
-        updatedCodes.push(existing.code);
+        updates.elevenLabsVoice = elevenLabsVoice;
+        updatedVoiceCodes.push(existing.code);
+      }
+      if (greeting && (existing.greeting ?? "").trim() !== greeting) {
+        updates.greeting = greeting;
+        updatedGreetingCodes.push(existing.code);
+      }
+      if (Object.keys(updates).length > 0) {
+        mergedLanguages[existingIndex] = { ...existing, ...updates };
       }
       continue;
     }
@@ -103,7 +115,7 @@ export function mergeHostedLanguagePresets(
       name: catalogLanguage.name,
       voice: "",
       elevenLabsVoice,
-      greeting: "",
+      greeting,
     });
     existingIndices.set(code, mergedLanguages.length - 1);
     addedCodes.push(code);
@@ -112,7 +124,8 @@ export function mergeHostedLanguagePresets(
   return {
     languages: mergedLanguages,
     addedCodes,
-    updatedCodes,
+    updatedVoiceCodes,
+    updatedGreetingCodes,
     unsupportedCodes: [...unsupportedCodes],
   };
 }

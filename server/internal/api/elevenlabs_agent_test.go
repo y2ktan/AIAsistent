@@ -21,7 +21,7 @@ import (
 )
 
 const hostedFixture = `{"agent_id":"agent_fixture","version_id":"version_fixture","platform_settings":{"auth":{"enable_auth":true}},"conversation_config":{"agent":{"prompt":{"tool_ids":[],"tools":[],"mcp_server_ids":[],"native_mcp_server_ids":[],"built_in_tools":{"end_call":null}}}}}`
-const hostedLanguageFixture = `{"agent_id":"agent_fixture","version_id":"version_fixture","platform_settings":{"auth":{"enable_auth":true}},"conversation_config":{"agent":{"language":"en","first_message":"Dashboard greeting","prompt":{"tool_ids":[],"tools":[],"mcp_server_ids":[],"native_mcp_server_ids":[],"built_in_tools":{"end_call":null}}},"tts":{"voice_id":"dashboard-en","model_id":"eleven_flash_v2_5","stability":0.4},"language_presets":{"zh":{"overrides":{"agent":{"first_message":"Dashboard Mandarin","language":"zh"},"tts":{"voice_id":"dashboard-zh","stability":0.6}},"dashboard_setting":"keep"},"ms":{"overrides":{"agent":{"first_message":"Dashboard Malay"},"tts":{"voice_id":"dashboard-ms"}}},"fr":{"overrides":{"agent":{"first_message":"Bonjour"},"tts":{"voice_id":"dashboard-fr"}}}}}}`
+const hostedLanguageFixture = `{"agent_id":"agent_fixture","version_id":"version_fixture","platform_settings":{"auth":{"enable_auth":true}},"conversation_config":{"agent":{"language":"en","first_message":"Dashboard greeting","prompt":{"tool_ids":[],"tools":[],"mcp_server_ids":[],"native_mcp_server_ids":[],"built_in_tools":{"end_call":null}}},"tts":{"voice_id":"dashboard-en","model_id":"eleven_flash_v2_5","stability":0.4},"language_presets":{"en":{"overrides":{"agent":{"first_message":"Preset English greeting"}}},"zh":{"overrides":{"agent":{"first_message":"Dashboard Mandarin","language":"zh"},"tts":{"voice_id":"dashboard-zh","stability":0.6}},"dashboard_setting":"keep"},"ms":{"overrides":{"agent":{"first_message":"Dashboard Malay"},"tts":{"voice_id":"dashboard-ms"}}},"fr":{"overrides":{"agent":{"first_message":"Bonjour"},"tts":{"voice_id":"dashboard-fr"}}}}}}`
 const hostedFixtureKey = "fixture-elevenlabs-secret"
 
 func TestValidateHostedSubagents(t *testing.T) {
@@ -282,7 +282,7 @@ func TestHostedLanguagePatchLeavesDashboardVoiceAndGreetingWhenUnconfigured(t *t
 }
 
 func TestHostedLanguagePresetDiscoveryAPI(t *testing.T) {
-	t.Run("returns sorted preset codes and assigned voice IDs only", func(t *testing.T) {
+	t.Run("returns sorted languages with their assigned voices and greetings", func(t *testing.T) {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("xi-api-key") != hostedFixtureKey {
 				t.Error("missing server-held credential")
@@ -304,6 +304,7 @@ func TestHostedLanguagePresetDiscoveryAPI(t *testing.T) {
 			LanguagePresets []struct {
 				Code            string `json:"code"`
 				ElevenLabsVoice string `json:"elevenLabsVoice"`
+				Greeting        string `json:"greeting"`
 			} `json:"languagePresets"`
 		}
 		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
@@ -311,18 +312,24 @@ func TestHostedLanguagePresetDiscoveryAPI(t *testing.T) {
 		}
 		codes := make([]string, len(result.LanguagePresets))
 		voices := map[string]string{}
+		greetings := map[string]string{}
 		for i, preset := range result.LanguagePresets {
 			codes[i] = preset.Code
 			voices[preset.Code] = preset.ElevenLabsVoice
+			greetings[preset.Code] = preset.Greeting
 		}
-		if strings.Join(codes, ",") != "fr,ms,zh" {
+		if strings.Join(codes, ",") != "en,fr,ms,zh" {
 			t.Fatalf("unexpected hosted preset codes: %v", codes)
 		}
-		if voices["ms"] != "dashboard-ms" || voices["zh"] != "dashboard-zh" || voices["fr"] != "dashboard-fr" {
+		if voices["en"] != "dashboard-en" || voices["ms"] != "dashboard-ms" ||
+			voices["zh"] != "dashboard-zh" || voices["fr"] != "dashboard-fr" {
 			t.Fatalf("unexpected hosted preset voice assignments: %v", voices)
 		}
-		if strings.Contains(response.Body.String(), "first_message") ||
-			strings.Contains(response.Body.String(), hostedFixtureKey) {
+		if greetings["en"] != "Dashboard greeting" || greetings["ms"] != "Dashboard Malay" ||
+			greetings["zh"] != "Dashboard Mandarin" || greetings["fr"] != "Bonjour" {
+			t.Fatalf("unexpected hosted preset greetings: %v", greetings)
+		}
+		if strings.Contains(response.Body.String(), hostedFixtureKey) {
 			t.Fatalf("endpoint returned unrelated hosted configuration or credential details: %s", response.Body.String())
 		}
 	})

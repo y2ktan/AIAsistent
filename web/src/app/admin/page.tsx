@@ -312,8 +312,10 @@ export default function AdminPage() {
     }
 
     let active = true;
+    const voiceDiscoveryProvider =
+      cfg.mode === "elevenlabs_agent" ? "elevenlabs" : cfg.speechProvider;
     apiFetch<TTSVoiceDiscovery>(
-      `/api/v1/admin/tts-voices?provider=${encodeURIComponent(cfg.speechProvider)}`
+      `/api/v1/admin/tts-voices?provider=${encodeURIComponent(voiceDiscoveryProvider)}`
     )
       .then((voices) => {
         if (!active) return;
@@ -754,7 +756,9 @@ export default function AdminPage() {
     setSyncingHostedLanguages(true);
     setNotice(null);
     try {
-      const response = await apiFetch<{ languagePresets: { code: string; elevenLabsVoice?: string }[] }>(
+      const response = await apiFetch<{
+        languagePresets: { code: string; elevenLabsVoice?: string; greeting?: string }[];
+      }>(
         "/api/v1/admin/voice-languages/hosted"
       );
       if (!Array.isArray(response.languagePresets)) {
@@ -778,19 +782,25 @@ export default function AdminPage() {
       const addedNames = result.addedCodes.map(
         (code) => current.catalog.find((language) => language.code === code)?.name || code
       );
-      const updatedNames = result.updatedCodes.map(
+      const updatedVoiceNames = result.updatedVoiceCodes.map(
+        (code) => current.catalog.find((language) => language.code === code)?.name || code
+      );
+      const updatedGreetingNames = result.updatedGreetingCodes.map(
         (code) => current.catalog.find((language) => language.code === code)?.name || code
       );
       const messages = [
         addedNames.length
           ? `Added ${addedNames.join(", ")} to the editor.`
           : "",
-        updatedNames.length
-          ? `Updated ElevenLabs voices for ${updatedNames.join(", ")}.`
+        updatedVoiceNames.length
+          ? `Updated ElevenLabs voices for ${updatedVoiceNames.join(", ")}.`
+          : "",
+        updatedGreetingNames.length
+          ? `Updated opening greetings for ${updatedGreetingNames.join(", ")}.`
           : "",
       ].filter(Boolean);
       if (messages.length === 0) {
-        messages.push("No hosted languages or voice assignments needed updating.");
+        messages.push("No hosted languages, voice assignments, or greetings needed updating.");
       } else {
         messages.push("Review and save to keep these changes.");
       }
