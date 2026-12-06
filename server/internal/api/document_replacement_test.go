@@ -174,6 +174,25 @@ func TestReplaceFailedPDFAdminAPI(t *testing.T) {
 	})
 }
 
+func TestReindexWithoutRetainedTextRequestsReupload(t *testing.T) {
+	store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+	doc := &rag.Document{
+		Title: "Legacy policy", Filename: "legacy.txt", MimeType: "text/plain",
+		Status: "failed",
+	}
+	if err := store.ragStore.CreateDocument(context.Background(), doc); err != nil {
+		t.Fatal(err)
+	}
+
+	response := hostedAPIRequest(
+		router, cookie, http.MethodPost, "/api/v1/admin/documents/"+doc.ID+"/reindex", `{}`,
+	)
+	if response.Code != http.StatusConflict ||
+		!strings.Contains(response.Body.String(), "Upload this source again") {
+		t.Fatalf("reindex without retained text should request re-upload: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestRAGUploadProgressNegotiation(t *testing.T) {
 	installAPITextPDFTools(t)
 	embeddingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

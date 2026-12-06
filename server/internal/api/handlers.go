@@ -408,11 +408,18 @@ func (s *Server) HandleReplaceFailedPDF(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) HandleReindexDocument(w http.ResponseWriter, r *http.Request) {
 	docID := r.PathValue("id")
-	if _, err := s.ragSvc.GetDocument(r.Context(), docID); errors.Is(err, rag.ErrNotFound) {
+	doc, err := s.ragSvc.GetDocument(r.Context(), docID)
+	if errors.Is(err, rag.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "document not found"})
 		return
 	} else if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load document"})
+		return
+	}
+	if !doc.HasExtractedText {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": "No extracted text is available for retry. Upload this source again to reprocess it.",
+		})
 		return
 	}
 	embedder, err := s.activeEmbedder(r.Context())
@@ -424,7 +431,7 @@ func (s *Server) HandleReindexDocument(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to reindex document"})
 		return
 	}
-	doc, err := s.ragSvc.GetDocument(r.Context(), docID)
+	doc, err = s.ragSvc.GetDocument(r.Context(), docID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "document was reindexed but its status could not be loaded"})
 		return
@@ -470,6 +477,10 @@ func (s *Server) HandleSyncHostedDocument(w http.ResponseWriter, r *http.Request
 	}
 	if doc.Status != "ready" {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Document must be locally ready before hosted synchronization."})
+		return
+	}
+	if doc.Origin != rag.DocumentOriginApplication {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Imported Knowledge Base documents cannot be synchronized back to ElevenLabs."})
 		return
 	}
 

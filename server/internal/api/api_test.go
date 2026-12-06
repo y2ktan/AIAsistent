@@ -69,6 +69,18 @@ func newMockRAGStore() *mockRAGStore {
 func (m *mockRAGStore) CreateDocument(_ context.Context, doc *rag.Document) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if doc.Origin == "" {
+		doc.Origin = rag.DocumentOriginApplication
+	}
+	if doc.HostedSourceDocID != "" {
+		for _, existing := range m.docs {
+			if existing.HostedSourceProvider == doc.HostedSourceProvider &&
+				existing.HostedSourceAgentID == doc.HostedSourceAgentID &&
+				existing.HostedSourceDocID == doc.HostedSourceDocID {
+				return rag.ErrHostedSourceAlreadyImported
+			}
+		}
+	}
 	m.seq++
 	doc.ID = "doc-" + string(rune('0'+m.seq))
 	doc.CreatedAt = time.Now()
@@ -89,6 +101,58 @@ func (m *mockRAGStore) UpdateDocumentStatus(_ context.Context, id, status, messa
 	return nil
 }
 
+func (m *mockRAGStore) UpdateExtractedText(_ context.Context, id, text string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	doc, ok := m.docs[id]
+	if !ok {
+		return rag.ErrNotFound
+	}
+	doc.ExtractedText = text
+	doc.HasExtractedText = strings.TrimSpace(text) != ""
+	return nil
+}
+
+func (m *mockRAGStore) PrepareHostedImport(_ context.Context, doc *rag.Document) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if doc.Origin != rag.DocumentOriginHostedImport || doc.HostedSourceProvider == "" ||
+		doc.HostedSourceAgentID == "" || doc.HostedSourceDocID == "" {
+		return rag.ErrInvalidHostedImport
+	}
+	for _, existing := range m.docs {
+		if existing.HostedSourceProvider != doc.HostedSourceProvider ||
+			existing.HostedSourceAgentID != doc.HostedSourceAgentID ||
+			existing.HostedSourceDocID != doc.HostedSourceDocID {
+			continue
+		}
+		doc.ID = existing.ID
+		doc.CreatedAt = existing.CreatedAt
+		doc.UpdatedAt = time.Now()
+		doc.ErrorMessage = ""
+		doc.ChunkCount = 0
+		doc.ExtractedText = ""
+		doc.HasExtractedText = false
+		doc.ElevenLabsDocID = ""
+		doc.ElevenLabsSyncedHash = ""
+		doc.ElevenLabsAgentID = ""
+		doc.ElevenLabsSyncStatus = "not_synced"
+		doc.ElevenLabsSyncError = ""
+		cp := *doc
+		m.docs[doc.ID] = &cp
+		delete(m.chunks, doc.ID)
+		return nil
+	}
+	m.seq++
+	doc.ID = "doc-" + string(rune('0'+m.seq))
+	doc.CreatedAt = time.Now()
+	doc.UpdatedAt = doc.CreatedAt
+	cp := *doc
+	m.docs[doc.ID] = &cp
+	delete(m.chunks, doc.ID)
+	return nil
+}
+
 func (m *mockRAGStore) ReplaceDocumentChunks(_ context.Context, id string, chunks []rag.DocumentChunk, text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -99,6 +163,7 @@ func (m *mockRAGStore) ReplaceDocumentChunks(_ context.Context, id string, chunk
 	m.chunks[id] = append([]rag.DocumentChunk(nil), chunks...)
 	doc.Status, doc.ErrorMessage, doc.ChunkCount = "ready", "", len(chunks)
 	doc.ExtractedText = text
+	doc.HasExtractedText = strings.TrimSpace(text) != ""
 	doc.ElevenLabsSyncStatus = "not_synced"
 	doc.ElevenLabsSyncError = ""
 	return nil
@@ -126,6 +191,7 @@ func (m *mockRAGStore) ReplaceFailedDocument(
 	doc.SizeBytes, doc.SHA256Hash = sizeBytes, sha256Hash
 	doc.Status, doc.ErrorMessage, doc.ChunkCount = "ready", "", len(chunks)
 	doc.ExtractedText = text
+	doc.HasExtractedText = strings.TrimSpace(text) != ""
 	doc.ElevenLabsSyncStatus = "not_synced"
 	doc.ElevenLabsSyncError = ""
 	return nil
@@ -150,7 +216,25 @@ func (m *mockRAGStore) GetDocument(_ context.Context, id string) (*rag.Document,
 		return nil, rag.ErrNotFound
 	}
 	cp := *doc
+	cp.HasExtractedText = strings.TrimSpace(cp.ExtractedText) != ""
 	return &cp, nil
+}
+
+func (m *mockRAGStore) GetDocumentByHostedSource(
+	_ context.Context,
+	provider, agentID, sourceDocID string,
+) (*rag.Document, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, doc := range m.docs {
+		if doc.HostedSourceProvider == provider && doc.HostedSourceAgentID == agentID &&
+			doc.HostedSourceDocID == sourceDocID {
+			cp := *doc
+			cp.HasExtractedText = strings.TrimSpace(cp.ExtractedText) != ""
+			return &cp, nil
+		}
+	}
+	return nil, rag.ErrNotFound
 }
 
 func (m *mockRAGStore) ListDocuments(_ context.Context) ([]rag.Document, error) {
@@ -158,7 +242,9 @@ func (m *mockRAGStore) ListDocuments(_ context.Context) ([]rag.Document, error) 
 	defer m.mu.Unlock()
 	out := make([]rag.Document, 0, len(m.docs))
 	for _, doc := range m.docs {
-		out = append(out, *doc)
+		cp := *doc
+		cp.HasExtractedText = strings.TrimSpace(cp.ExtractedText) != ""
+		out = append(out, cp)
 	}
 	return out, nil
 }
@@ -168,7 +254,7 @@ func (m *mockRAGStore) ListReadyDocumentsForHostedSync(_ context.Context) ([]rag
 	defer m.mu.Unlock()
 	var out []rag.Document
 	for id, doc := range m.docs {
-		if doc.Status != "ready" {
+		if doc.Status != "ready" || doc.Origin != rag.DocumentOriginApplication {
 			continue
 		}
 		cp := *doc

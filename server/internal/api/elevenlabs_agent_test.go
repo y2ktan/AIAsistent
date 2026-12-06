@@ -1208,6 +1208,9 @@ func seedHostedDocument(store *mockAllStore, doc rag.Document) {
 	if doc.ID == "" {
 		doc.ID = "doc-fixture"
 	}
+	if doc.Origin == "" {
+		doc.Origin = rag.DocumentOriginApplication
+	}
 	doc.Status = "ready"
 	cp := doc
 	store.ragStore.docs[doc.ID] = &cp
@@ -1603,7 +1606,7 @@ func TestHostedDisabledRAGKeepsDocumentLifecycleLocal(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &uploaded); err != nil {
 		t.Fatal(err)
 	}
-	if response.Code != http.StatusCreated || uploaded.Document.Status != "ready" {
+	if response.Code != http.StatusCreated || uploaded.Document.Status != "ready" || !uploaded.Document.HasExtractedText {
 		t.Fatalf("local ingest failed: %d %s", response.Code, response.Body.String())
 	}
 	response = hostedAPIRequest(router, cookie, http.MethodPost, "/api/v1/admin/documents/"+uploaded.Document.ID+"/reindex", `{}`)

@@ -12,17 +12,401 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"aegis-voice/server/internal/rag"
 	"aegis-voice/server/internal/security"
+	htmlparser "golang.org/x/net/html"
 )
 
 const (
-	hostedRAGMinimumBytes      = 500
-	hostedRAGModel             = "e5_mistral_7b_instruct"
-	hostedDocumentSyncTimeout  = 60 * time.Second
-	hostedSyncStateSaveTimeout = 5 * time.Second
+	hostedRAGMinimumBytes         = 500
+	hostedRAGModel                = "e5_mistral_7b_instruct"
+	hostedDocumentSyncTimeout     = 60 * time.Second
+	hostedSyncStateSaveTimeout    = 5 * time.Second
+	hostedKnowledgeBasePageSize   = 100
+	hostedKnowledgeBaseMaxPages   = 100
+	maxHostedDocumentContentBytes = 1 << 20
 )
+
+type adminHostedKnowledgeBaseDocument struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Type            string `json:"type"`
+	Imported        bool   `json:"imported"`
+	LocalDocumentID string `json:"localDocumentId,omitempty"`
+	LocalStatus     string `json:"localStatus,omitempty"`
+	LocalHasText    bool   `json:"localHasExtractedText"`
+}
+
+type hostedKnowledgeBaseContent struct {
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	Type               string `json:"type"`
+	ExtractedInnerHTML string `json:"extracted_inner_html"`
+	ContentFormat      string `json:"content_format"`
+}
+
+func (s *Server) HandleListHostedKnowledgeBaseDocuments(w http.ResponseWriter, r *http.Request) {
+	config, err := s.adminStore.GetAgentConfig(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted agent configuration"})
+		return
+	}
+	if config == nil || config.Mode != "elevenlabs_agent" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Switch to hosted mode before importing Knowledge Base documents."})
+		return
+	}
+	if s.ragSvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "local document storage is unavailable"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), hostedDocumentSyncTimeout)
+	defer cancel()
+	agent, key, client, err := s.hostedKnowledgeBaseAgent(ctx, config)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+
+	attachedIDs, err := attachedHostedKnowledgeBaseIDs(agent)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	items, err := listAttachedHostedKnowledgeBaseDocuments(ctx, client, key, attachedIDs)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Name == items[j].Name {
+			return items[i].ID < items[j].ID
+		}
+		return items[i].Name < items[j].Name
+	})
+	for i := range items {
+		doc, err := s.ragSvc.GetDocumentByHostedSource(
+			ctx, "elevenlabs", config.ElevenLabsAgentID, items[i].ID,
+		)
+		if errors.Is(err, rag.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load imported document status"})
+			return
+		}
+		items[i].Imported = true
+		items[i].LocalDocumentID = doc.ID
+		items[i].LocalStatus = doc.Status
+		items[i].LocalHasText = doc.HasExtractedText
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"documents": items})
+}
+
+func (s *Server) HandleGetHostedKnowledgeBaseDocumentContent(w http.ResponseWriter, r *http.Request) {
+	config, err := s.adminStore.GetAgentConfig(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted agent configuration"})
+		return
+	}
+	if config == nil || config.Mode != "elevenlabs_agent" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Switch to hosted mode before importing Knowledge Base documents."})
+		return
+	}
+	docID := r.PathValue("id")
+	if !validHostedID(docID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid hosted document ID"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), hostedDocumentSyncTimeout)
+	defer cancel()
+	agent, key, client, err := s.hostedKnowledgeBaseAgent(ctx, config)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	attachedIDs, err := attachedHostedKnowledgeBaseIDs(agent)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if _, attached := attachedIDs[docID]; !attached {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "document is not attached to the configured hosted agent"})
+		return
+	}
+	content, err := getHostedKnowledgeBaseDocumentContent(
+		ctx, client, key, config.ElevenLabsAgentID, docID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"document": content})
+}
+
+func (s *Server) HandleImportHostedKnowledgeBaseDocument(w http.ResponseWriter, r *http.Request) {
+	config, err := s.adminStore.GetAgentConfig(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted agent configuration"})
+		return
+	}
+	if config == nil || config.Mode != "elevenlabs_agent" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Switch to hosted mode before importing Knowledge Base documents."})
+		return
+	}
+	if s.ragSvc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "local document storage is unavailable"})
+		return
+	}
+	docID := r.PathValue("id")
+	if !validHostedID(docID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid hosted document ID"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), hostedDocumentSyncTimeout)
+	defer cancel()
+	agent, key, client, err := s.hostedKnowledgeBaseAgent(ctx, config)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	attachedIDs, err := attachedHostedKnowledgeBaseIDs(agent)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if _, attached := attachedIDs[docID]; !attached {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "document is not attached to the configured hosted agent"})
+		return
+	}
+	content, err := getHostedKnowledgeBaseDocumentContent(
+		ctx, client, key, config.ElevenLabsAgentID, docID,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	text, err := normalizeHostedKnowledgeBaseContent(content)
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
+	embedder, embedderErr := s.activeEmbedder(ctx)
+	doc, err := s.ragSvc.ImportHostedText(
+		ctx, content.Name, text, "elevenlabs", config.ElevenLabsAgentID, docID, embedder,
+	)
+	if err != nil && doc == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to save imported document"})
+		return
+	}
+	if err != nil {
+		s.audit(r.Context(), r, "admin.rag.hosted_import", "document", doc.ID, "failed", map[string]any{"status": doc.Status})
+		warning := "Imported content was retained locally but indexing failed: " + doc.ErrorMessage
+		if embedderErr != nil {
+			warning = "Imported content was retained locally but indexing failed. Configure the embedding endpoint, model, and provider API key in AI Agent settings, then retry indexing."
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"document": doc, "warning": warning})
+		return
+	}
+	s.audit(r.Context(), r, "admin.rag.hosted_import", "document", doc.ID, "success", map[string]any{"status": doc.Status})
+	writeJSON(w, http.StatusOK, map[string]any{"document": doc})
+}
+
+func normalizeHostedKnowledgeBaseContent(content *hostedKnowledgeBaseContent) (string, error) {
+	if content == nil || !utf8.ValidString(content.ExtractedInnerHTML) ||
+		strings.ContainsRune(content.ExtractedInnerHTML, '\x00') {
+		return "", errors.New("The selected Knowledge Base document contains unsupported text.")
+	}
+	var raw string
+	if content.ContentFormat == "markdown" {
+		raw = content.ExtractedInnerHTML
+	} else if content.ContentFormat == "html" {
+		root, err := htmlparser.Parse(strings.NewReader(content.ExtractedInnerHTML))
+		if err != nil {
+			return "", errors.New("The selected Knowledge Base document could not be converted to text.")
+		}
+		var output strings.Builder
+		var walk func(*htmlparser.Node)
+		walk = func(node *htmlparser.Node) {
+			if node.Type == htmlparser.ElementNode {
+				switch node.Data {
+				case "head", "script", "style", "template", "noscript", "svg", "iframe", "object":
+					return
+				}
+				if isHostedHTMLBlock(node.Data) {
+					output.WriteByte('\n')
+				}
+			}
+			if node.Type == htmlparser.TextNode {
+				output.WriteString(node.Data)
+			}
+			for child := node.FirstChild; child != nil; child = child.NextSibling {
+				walk(child)
+			}
+			if node.Type == htmlparser.ElementNode && isHostedHTMLBlock(node.Data) {
+				output.WriteByte('\n')
+			}
+		}
+		walk(root)
+		raw = output.String()
+	} else {
+		return "", errors.New("The selected Knowledge Base document uses an unsupported content format.")
+	}
+	text := normalizeHostedTextWhitespace(raw)
+	if text == "" {
+		return "", errors.New("The selected Knowledge Base document has no readable text.")
+	}
+	return text, nil
+}
+
+func isHostedHTMLBlock(tag string) bool {
+	switch tag {
+	case "address", "article", "blockquote", "br", "dd", "div", "dl", "dt", "fieldset",
+		"figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
+		"header", "hr", "li", "main", "ol", "p", "pre", "section", "table", "tbody",
+		"td", "tfoot", "th", "thead", "tr", "ul":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeHostedTextWhitespace(raw string) string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(raw, "\n")
+	normalized := make([]string, 0, len(lines))
+	lastBlank := true
+	for _, line := range lines {
+		line = strings.Join(strings.Fields(line), " ")
+		if line == "" {
+			if !lastBlank {
+				normalized = append(normalized, "")
+				lastBlank = true
+			}
+			continue
+		}
+		normalized = append(normalized, line)
+		lastBlank = false
+	}
+	return strings.TrimSpace(strings.Join(normalized, "\n"))
+}
+
+func (s *Server) hostedKnowledgeBaseAgent(
+	ctx context.Context,
+	config *AgentConfigRecord,
+) (*hostedAgent, string, *http.Client, error) {
+	key, err := s.hostedKey(config)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if !validHostedID(config.ElevenLabsAgentID) {
+		return nil, "", nil, errors.New("Configure a valid private ElevenLabs agent ID.")
+	}
+	client := newHostedClientWithTimeout(s.allowPrivate, hostedDocumentSyncTimeout)
+	agent, err := loadHostedAgent(ctx, client, key, config.ElevenLabsAgentID)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return agent, key, client, nil
+}
+
+func attachedHostedKnowledgeBaseIDs(agent *hostedAgent) (map[string]struct{}, error) {
+	if agent == nil || agent.Conversation == nil || agent.Conversation.Agent == nil ||
+		agent.Conversation.Agent.Prompt == nil {
+		return nil, errors.New("ElevenLabs returned incomplete agent configuration.")
+	}
+	attached := make(map[string]struct{})
+	for _, raw := range agent.Conversation.Agent.Prompt.KnowledgeBase {
+		var entry hostedKnowledgeBaseEntry
+		if err := json.Unmarshal(raw, &entry); err != nil || !validHostedID(entry.ID) {
+			return nil, errors.New("ElevenLabs returned an invalid Knowledge Base attachment.")
+		}
+		if entry.Type != "folder" {
+			attached[entry.ID] = struct{}{}
+		}
+	}
+	return attached, nil
+}
+
+func listAttachedHostedKnowledgeBaseDocuments(
+	ctx context.Context,
+	client *http.Client,
+	key string,
+	attachedIDs map[string]struct{},
+) ([]adminHostedKnowledgeBaseDocument, error) {
+	if len(attachedIDs) == 0 {
+		return []adminHostedKnowledgeBaseDocument{}, nil
+	}
+	found := make(map[string]adminHostedKnowledgeBaseDocument, len(attachedIDs))
+	cursor := ""
+	for pageNumber := 0; pageNumber < hostedKnowledgeBaseMaxPages; pageNumber++ {
+		query := url.Values{"page_size": {fmt.Sprint(hostedKnowledgeBasePageSize)}}
+		if cursor != "" {
+			query.Set("cursor", cursor)
+		}
+		var page struct {
+			Documents  []hostedKnowledgeBaseEntry `json:"documents"`
+			HasMore    bool                       `json:"has_more"`
+			NextCursor string                     `json:"next_cursor"`
+		}
+		if err := hostedRequest(ctx, client, key, "/v1/convai/knowledge-base?"+query.Encode(), &page); err != nil {
+			return nil, err
+		}
+		for _, doc := range page.Documents {
+			if _, attached := attachedIDs[doc.ID]; !attached {
+				continue
+			}
+			found[doc.ID] = adminHostedKnowledgeBaseDocument{
+				ID: doc.ID, Name: doc.Name, Type: doc.Type,
+			}
+		}
+		if len(found) == len(attachedIDs) || !page.HasMore {
+			items := make([]adminHostedKnowledgeBaseDocument, 0, len(found))
+			for _, doc := range found {
+				items = append(items, doc)
+			}
+			return items, nil
+		}
+		if page.NextCursor == "" || page.NextCursor == cursor {
+			return nil, errors.New("ElevenLabs returned an invalid Knowledge Base page cursor.")
+		}
+		cursor = page.NextCursor
+	}
+	return nil, errors.New("Knowledge Base discovery exceeded the supported pagination limit.")
+}
+
+func getHostedKnowledgeBaseDocumentContent(
+	ctx context.Context,
+	client *http.Client,
+	key, agentID, docID string,
+) (*hostedKnowledgeBaseContent, error) {
+	if !validHostedID(agentID) || !validHostedID(docID) {
+		return nil, errors.New("The hosted Knowledge Base document reference is invalid.")
+	}
+	query := url.Values{"agent_id": {agentID}}
+	path := "/v1/convai/knowledge-base/" + url.PathEscape(docID) + "?" + query.Encode()
+	var content hostedKnowledgeBaseContent
+	if err := hostedRequest(ctx, client, key, path, &content); err != nil {
+		return nil, err
+	}
+	if content.ID != docID || content.Type != "text" && content.Type != "url" && content.Type != "file" {
+		return nil, errors.New("The selected Knowledge Base document has an unsupported content type.")
+	}
+	if strings.TrimSpace(content.Name) == "" || len(content.ExtractedInnerHTML) == 0 {
+		return nil, errors.New("The selected Knowledge Base document has no readable content.")
+	}
+	if len([]byte(content.ExtractedInnerHTML)) > maxHostedDocumentContentBytes {
+		return nil, errors.New("The selected Knowledge Base document exceeds the import size limit.")
+	}
+	if content.ContentFormat == "" {
+		content.ContentFormat = "html"
+	}
+	if content.ContentFormat != "html" && content.ContentFormat != "markdown" {
+		return nil, errors.New("The selected Knowledge Base document uses an unsupported content format.")
+	}
+	return &content, nil
+}
 
 func (s *Server) syncHostedDocuments(ctx context.Context, config *AgentConfigRecord) error {
 	if config == nil || config.Mode != "elevenlabs_agent" {
@@ -38,6 +422,13 @@ func (s *Server) syncHostedDocuments(ctx context.Context, config *AgentConfigRec
 	if err != nil {
 		return errors.New("Could not load ready local documents for hosted synchronization.")
 	}
+	applicationDocs := readyDocs[:0]
+	for _, doc := range readyDocs {
+		if doc.Origin == rag.DocumentOriginApplication {
+			applicationDocs = append(applicationDocs, doc)
+		}
+	}
+	readyDocs = applicationDocs
 	markReadyFailed := func(syncErr error) error {
 		for i := range readyDocs {
 			doc := &readyDocs[i]
@@ -152,7 +543,7 @@ func (s *Server) syncHostedDocuments(ctx context.Context, config *AgentConfigRec
 		return errors.New("Could not reload local document synchronization state.")
 	}
 	for _, doc := range allDocs {
-		if doc.ElevenLabsDocID != "" {
+		if doc.Origin == rag.DocumentOriginApplication && doc.ElevenLabsDocID != "" {
 			managedIDs[doc.ElevenLabsDocID] = struct{}{}
 		}
 	}
@@ -208,7 +599,7 @@ func (s *Server) syncHostedDocument(ctx context.Context, config *AgentConfigReco
 	}
 	managedIDs := make(map[string]struct{}, len(docs)+1)
 	for _, currentDoc := range docs {
-		if currentDoc.ElevenLabsDocID != "" {
+		if currentDoc.Origin == rag.DocumentOriginApplication && currentDoc.ElevenLabsDocID != "" {
 			managedIDs[currentDoc.ElevenLabsDocID] = struct{}{}
 		}
 	}
@@ -218,6 +609,9 @@ func (s *Server) syncHostedDocument(ctx context.Context, config *AgentConfigReco
 	}
 	if doc.Status != "ready" {
 		return errors.New("Document must be locally ready before hosted synchronization.")
+	}
+	if doc.Origin != rag.DocumentOriginApplication {
+		return errors.New("Imported Knowledge Base documents cannot be synchronized back to ElevenLabs.")
 	}
 	if doc.ElevenLabsDocID != "" {
 		managedIDs[doc.ElevenLabsDocID] = struct{}{}
@@ -301,7 +695,7 @@ func (s *Server) syncHostedDocument(ctx context.Context, config *AgentConfigReco
 		return errors.New("Could not reload local document synchronization state.")
 	}
 	for _, currentDoc := range allDocs {
-		if currentDoc.ElevenLabsDocID != "" {
+		if currentDoc.Origin == rag.DocumentOriginApplication && currentDoc.ElevenLabsDocID != "" {
 			managedIDs[currentDoc.ElevenLabsDocID] = struct{}{}
 		}
 	}
@@ -408,7 +802,8 @@ func (s *Server) markHostedSyncFailures(
 	syncErr error,
 ) error {
 	for i := range docs {
-		if docs[i].Status != "ready" || docs[i].ElevenLabsSyncStatus == "failed" {
+		if docs[i].Origin != rag.DocumentOriginApplication ||
+			docs[i].Status != "ready" || docs[i].ElevenLabsSyncStatus == "failed" {
 			continue
 		}
 		if err := s.saveHostedSyncState(
@@ -519,7 +914,8 @@ func hostedKnowledgeBaseForSync(
 		return docs[i].Title < docs[j].Title
 	})
 	for _, doc := range docs {
-		if doc.Status != "ready" ||
+		if doc.Origin != rag.DocumentOriginApplication ||
+			doc.Status != "ready" ||
 			doc.ElevenLabsAgentID != agentID ||
 			doc.ElevenLabsDocID == "" ||
 			doc.ElevenLabsSyncStatus != "synced" && doc.ElevenLabsSyncStatus != "indexing" {
@@ -591,7 +987,7 @@ func (s *Server) cleanupDisabledHostedRAG(ctx context.Context, config *AgentConf
 	}
 	byAgent := make(map[string][]rag.Document)
 	for _, doc := range docs {
-		if doc.ElevenLabsDocID == "" {
+		if doc.Origin != rag.DocumentOriginApplication || doc.ElevenLabsDocID == "" {
 			continue
 		}
 		if !validHostedID(doc.ElevenLabsAgentID) || !validHostedID(doc.ElevenLabsDocID) {
@@ -681,7 +1077,7 @@ func (s *Server) cleanupDisabledHostedRAG(ctx context.Context, config *AgentConf
 }
 
 func (s *Server) deleteTrackedHostedDocument(ctx context.Context, doc *rag.Document) error {
-	if doc == nil || doc.ElevenLabsDocID == "" {
+	if doc == nil || doc.Origin != rag.DocumentOriginApplication || doc.ElevenLabsDocID == "" {
 		return nil
 	}
 	config, err := s.adminStore.GetAgentConfig(ctx)

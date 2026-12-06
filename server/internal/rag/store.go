@@ -7,6 +7,13 @@ import (
 )
 
 var ErrDocumentNotFailed = errors.New("document is not a failed PDF")
+var ErrHostedSourceAlreadyImported = errors.New("hosted Knowledge Base source is already imported")
+var ErrInvalidHostedImport = errors.New("hosted import provenance is incomplete")
+
+const (
+	DocumentOriginApplication  = "application"
+	DocumentOriginHostedImport = "hosted_import"
+)
 
 type Document struct {
 	ID                   string    `json:"id"`
@@ -20,6 +27,12 @@ type Document struct {
 	ChunkCount           int       `json:"chunkCount"`
 	UploadedBy           *string   `json:"uploadedBy,omitempty"`
 	ExtractedText        string    `json:"-"`
+	HasExtractedText     bool      `json:"hasExtractedText"`
+	Origin               string    `json:"origin"`
+	HostedSourceProvider string    `json:"hostedSourceProvider,omitempty"`
+	HostedSourceAgentID  string    `json:"hostedSourceAgentId,omitempty"`
+	HostedSourceDocID    string    `json:"hostedSourceDocumentId,omitempty"`
+	HostedSourceHash     string    `json:"-"`
 	ElevenLabsDocID      string    `json:"-"`
 	ElevenLabsSyncedHash string    `json:"-"`
 	ElevenLabsAgentID    string    `json:"-"`
@@ -49,10 +62,13 @@ type RetrievedChunk struct {
 type Store interface {
 	CreateDocument(ctx context.Context, doc *Document) error
 	UpdateDocumentStatus(ctx context.Context, docID, status, errMsg string, chunkCount int) error
+	UpdateExtractedText(ctx context.Context, docID, extractedText string) error
+	PrepareHostedImport(ctx context.Context, doc *Document) error
 	ReplaceDocumentChunks(ctx context.Context, docID string, chunks []DocumentChunk, extractedText string) error
 	ReplaceFailedDocument(ctx context.Context, docID, filename, mimeType string, sizeBytes int64, sha256Hash string, chunks []DocumentChunk, extractedText string) error
 	DeleteDocument(ctx context.Context, docID string) error
 	GetDocument(ctx context.Context, docID string) (*Document, error)
+	GetDocumentByHostedSource(ctx context.Context, provider, agentID, sourceDocID string) (*Document, error)
 	ListDocuments(ctx context.Context) ([]Document, error)
 	ListReadyDocumentsForHostedSync(ctx context.Context) ([]Document, error)
 	UpdateElevenLabsSyncState(ctx context.Context, docID, elevenLabsDocID, syncedHash, agentID, status, errMsg string) error

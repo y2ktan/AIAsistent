@@ -30,10 +30,13 @@ const mcpMocks = vi.hoisted(() => ({
   hostedLanguagePresets: [] as { code: string; elevenLabsVoice?: string; greeting?: string }[],
   hostedLanguageError: "",
   documents: [] as Record<string, unknown>[],
+  hostedDocuments: [] as Record<string, unknown>[],
+  hostedImportCalls: [] as string[],
   hostedSyncCalls: 0,
   hostedSyncError: "",
   documentSyncCalls: [] as string[],
   documentSyncStatus: "synced",
+  documentReindexCalls: [] as string[],
   upload: vi.fn(),
 }));
 
@@ -57,7 +60,31 @@ vi.mock("@/lib/api-client", () => ({
       return { ok: true, message: "Private RAG-only agent verified. Test grounding and playback separately." };
     }
     if (path.endsWith("/users")) return { users: [] };
+    if (path.endsWith("/hosted-documents")) return { documents: mcpMocks.hostedDocuments };
+    if (path.includes("/hosted-documents/") && path.endsWith("/import")) {
+      const hostedDocumentID = path.split("/").at(-2) || "";
+      mcpMocks.hostedImportCalls.push(hostedDocumentID);
+      const document = {
+        id: `local-${hostedDocumentID}`,
+        title: `Imported ${hostedDocumentID}`,
+        filename: `${hostedDocumentID}.txt`,
+        sizeBytes: 16,
+        status: "ready",
+        hasExtractedText: true,
+        chunkCount: 1,
+        createdAt: "2026-01-01T00:00:00Z",
+      };
+      return { document };
+    }
     if (path.endsWith("/documents")) return { documents: mcpMocks.documents };
+    if (path.endsWith("/reindex") && path.includes("/documents/")) {
+      const docId = path.split("/").at(-2) || "";
+      mcpMocks.documentReindexCalls.push(docId);
+      mcpMocks.documents = mcpMocks.documents.map((doc) =>
+        doc.id === docId ? { ...doc, status: "ready" } : doc
+      );
+      return { document: mcpMocks.documents.find((doc) => doc.id === docId) };
+    }
     if (path.endsWith("/sync") && path.includes("/documents/")) {
       const docId = path.split("/").at(-2) || "";
       mcpMocks.documentSyncCalls.push(docId);
@@ -178,10 +205,13 @@ describe("admin form autofill settings", () => {
     ];
     mcpMocks.hostedLanguageError = "";
     mcpMocks.documents = [];
+    mcpMocks.hostedDocuments = [];
+    mcpMocks.hostedImportCalls = [];
     mcpMocks.hostedSyncCalls = 0;
     mcpMocks.hostedSyncError = "";
     mcpMocks.documentSyncCalls = [];
     mcpMocks.documentSyncStatus = "synced";
+    mcpMocks.documentReindexCalls = [];
     mcpMocks.upload.mockReset();
   });
 
@@ -298,6 +328,91 @@ describe("admin form autofill settings", () => {
     expect(container.textContent).toContain(status);
   });
 
+  it("imports selected hosted documents, retries failed indexing, and shows already-imported actions", async () => {
+    mcpMocks.agentConfig = { mode: "elevenlabs_agent", elevenLabsAgentId: "agent_fixture" };
+    mcpMocks.hostedDocuments = [
+      {
+        id: "hosted-new",
+        name: "New hosted policy",
+        type: "text",
+        imported: false,
+        localHasExtractedText: false,
+      },
+      {
+        id: "hosted-failed",
+        name: "Failed hosted policy",
+        type: "text",
+        imported: true,
+        localDocumentId: "local-failed",
+        localStatus: "failed",
+        localHasExtractedText: true,
+      },
+      {
+        id: "hosted-existing",
+        name: "Existing hosted policy",
+        type: "text",
+        imported: true,
+        localDocumentId: "local-existing",
+        localStatus: "ready",
+        localHasExtractedText: true,
+      },
+    ];
+    mcpMocks.documents = [
+      {
+        id: "local-failed",
+        title: "Failed hosted policy",
+        filename: "failed.txt",
+        status: "failed",
+        hasExtractedText: true,
+        chunkCount: 0,
+      },
+      {
+        id: "local-existing",
+        title: "Existing hosted policy",
+        filename: "existing.txt",
+        status: "ready",
+        hasExtractedText: true,
+        chunkCount: 1,
+      },
+    ];
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((button) => button.textContent?.includes("RAG Knowledge"))
+        ?.click();
+    });
+
+    expect(container.textContent).toContain("Already imported · ready");
+    expect(Array.from(container.querySelectorAll("button")).some((button) =>
+      button.textContent?.trim() === "Re-import snapshot"
+    )).toBe(true);
+
+    const newDocumentCheckbox = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Select hosted document New hosted policy"]'
+    );
+    await act(async () => newDocumentCheckbox?.click());
+    const importButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.trim() === "Import / refresh selected"
+    );
+    await act(async () => importButton?.click());
+    expect(mcpMocks.hostedImportCalls).toEqual(["hosted-new"]);
+    expect(container.textContent).toContain("New hosted policy");
+    expect(container.textContent).toContain("Already imported · ready");
+
+    const retryButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.trim() === "Retry indexing"
+    );
+    await act(async () => retryButton?.click());
+    expect(mcpMocks.documentReindexCalls).toEqual(["local-failed"]);
+    expect(container.textContent).toContain("Already imported · ready");
+    expect(Array.from(container.querySelectorAll("button")).some((button) =>
+      button.textContent?.trim() === "Re-import snapshot"
+    )).toBe(true);
+  });
+
   it("shows upload and processing progress, then clears it and preserves the error notice on failure", async () => {
     let reportProgress!: (progress: {
       uploadPercentage?: number;
@@ -387,6 +502,37 @@ describe("admin form autofill settings", () => {
     }));
     expect(container.textContent).not.toContain("Processing Chunking 25%");
     expect(container.textContent).toContain("Replacement PDF processed and indexed.");
+  });
+
+  it("offers indexing retry only when failed documents have retained text", async () => {
+    mcpMocks.documents = [
+      {
+        id: "retry-doc", title: "Retry policy", filename: "retry.txt", status: "failed",
+        chunkCount: 0, hasExtractedText: true,
+      },
+      {
+        id: "legacy-doc", title: "Legacy policy", filename: "legacy.txt", status: "failed",
+        chunkCount: 0, hasExtractedText: false,
+      },
+    ];
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((button) => button.textContent?.includes("RAG Knowledge"))
+        ?.click();
+    });
+
+    expect(container.textContent).toContain("No extracted text was retained. Upload this source again");
+    const retry = Array.from(container.querySelectorAll("button"))
+      .find((button) => button.textContent?.includes("Retry indexing"));
+    expect(retry).toBeDefined();
+    await act(async () => retry?.click());
+    expect(mcpMocks.documentReindexCalls).toEqual(["retry-doc"]);
+    expect(container.textContent).toContain("Document indexing completed.");
   });
 
   it("renders Audio Focus enabled by default in AI Agent settings", async () => {
@@ -519,7 +665,8 @@ describe("admin form autofill settings", () => {
     mcpMocks.agentConfig = {
       mode: "cascaded", speechProvider: "elevenlabs", elevenLabsAgentId: "agent_fixture",
       elevenLabsApiKeyPreview: "*****cret", llmBaseUrl: "https://llm.example/v1",
-      llmModel: "retained-model", systemInstructions: "Retained backend prompt",
+      apiKeyPreview: "*****vider", embeddingBaseUrl: "https://embed.example/v1",
+      embeddingModel: "embed-model", llmModel: "retained-model", systemInstructions: "Retained backend prompt",
     };
     container = document.createElement("div");
     document.body.append(container);
@@ -534,6 +681,9 @@ describe("admin form autofill settings", () => {
     });
     expect(container.querySelector<HTMLInputElement>("#elevenlabs-api-key")?.value).toBe("");
     expect(container.querySelector<HTMLInputElement>("#elevenlabs-agent-id")?.value).toBe("agent_fixture");
+    expect(container.querySelector<HTMLInputElement>("#embedding-base-url")?.value).toBe("https://embed.example/v1");
+    expect(container.querySelector<HTMLInputElement>("#embedding-model")?.value).toBe("embed-model");
+    expect(container.querySelector<HTMLInputElement>("#provider-api-key")?.value).toBe("");
     expect(container.querySelector("fieldset")?.disabled).toBe(true);
     const instructions = container.querySelector<HTMLTextAreaElement>("#system-instructions");
     expect(instructions?.disabled).toBe(false);
@@ -541,6 +691,7 @@ describe("admin form autofill settings", () => {
     await act(async () => container.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(mcpMocks.agentConfigSaves[0]).toMatchObject({
       mode: "elevenlabs_agent", elevenLabsAgentId: "agent_fixture", elevenLabsApiKey: "",
+      apiKey: "", embeddingBaseUrl: "https://embed.example/v1", embeddingModel: "embed-model",
       speechProvider: "elevenlabs", llmModel: "retained-model",
       llmBaseUrl: "https://llm.example/v1", systemInstructions: "Retained backend prompt",
     });

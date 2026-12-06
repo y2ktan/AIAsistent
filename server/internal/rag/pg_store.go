@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 )
@@ -22,12 +23,24 @@ func NewPGStore(pool *pgxpool.Pool) *PGStore {
 }
 
 func (s *PGStore) CreateDocument(ctx context.Context, doc *Document) error {
-	return s.pool.QueryRow(ctx, `
-		INSERT INTO documents (title, filename, mime_type, size_bytes, sha256_hash, status, uploaded_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7::uuid)
+	if doc.Origin == "" {
+		doc.Origin = DocumentOriginApplication
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO documents (
+			title, filename, mime_type, size_bytes, sha256_hash, status, uploaded_by,
+			origin, hosted_source_provider, hosted_source_agent_id, hosted_source_document_id, hosted_source_hash
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $8, $9, $10, $11, $12)
 		RETURNING id::text, created_at, updated_at
-	`, doc.Title, doc.Filename, doc.MimeType, doc.SizeBytes, doc.SHA256Hash, doc.Status, doc.UploadedBy).
+	`, doc.Title, doc.Filename, doc.MimeType, doc.SizeBytes, doc.SHA256Hash, doc.Status, doc.UploadedBy,
+		doc.Origin, doc.HostedSourceProvider, doc.HostedSourceAgentID, doc.HostedSourceDocID, doc.HostedSourceHash).
 		Scan(&doc.ID, &doc.CreatedAt, &doc.UpdatedAt)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "idx_documents_hosted_source_identity" {
+		return ErrHostedSourceAlreadyImported
+	}
+	return err
 }
 
 func (s *PGStore) UpdateDocumentStatus(ctx context.Context, docID, status, errMsg string, chunkCount int) error {
@@ -43,6 +56,71 @@ func (s *PGStore) UpdateDocumentStatus(ctx context.Context, docID, status, errMs
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *PGStore) UpdateExtractedText(ctx context.Context, docID, extractedText string) error {
+	ct, err := s.pool.Exec(ctx, `
+		UPDATE documents
+		SET extracted_text = $2, updated_at = NOW()
+		WHERE id = $1::uuid
+	`, docID, extractedText)
+	if err != nil {
+		return err
+	}
+	if ct.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *PGStore) PrepareHostedImport(ctx context.Context, doc *Document) error {
+	if doc.Origin != DocumentOriginHostedImport || doc.HostedSourceProvider == "" ||
+		doc.HostedSourceAgentID == "" || doc.HostedSourceDocID == "" {
+		return ErrInvalidHostedImport
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	err = tx.QueryRow(ctx, `
+		INSERT INTO documents (
+			title, filename, mime_type, size_bytes, sha256_hash, status,
+			origin, hosted_source_provider, hosted_source_agent_id, hosted_source_document_id, hosted_source_hash
+		)
+		VALUES ($1, $2, $3, $4, $5, 'processing', $6, $7, $8, $9, $10)
+		ON CONFLICT (hosted_source_provider, hosted_source_agent_id, hosted_source_document_id)
+		WHERE hosted_source_document_id <> ''
+		DO UPDATE SET
+			title = EXCLUDED.title,
+			filename = EXCLUDED.filename,
+			mime_type = EXCLUDED.mime_type,
+			size_bytes = EXCLUDED.size_bytes,
+			sha256_hash = EXCLUDED.sha256_hash,
+			status = 'processing',
+			error_message = '',
+			chunk_count = 0,
+			extracted_text = '',
+			origin = EXCLUDED.origin,
+			hosted_source_hash = EXCLUDED.hosted_source_hash,
+			elevenlabs_doc_id = '',
+			elevenlabs_synced_hash = '',
+			elevenlabs_agent_id = '',
+			elevenlabs_sync_status = 'not_synced',
+			elevenlabs_sync_error = '',
+			updated_at = NOW()
+		RETURNING id::text, created_at, updated_at
+	`, doc.Title, doc.Filename, doc.MimeType, doc.SizeBytes, doc.SHA256Hash,
+		doc.Origin, doc.HostedSourceProvider, doc.HostedSourceAgentID, doc.HostedSourceDocID, doc.HostedSourceHash).
+		Scan(&doc.ID, &doc.CreatedAt, &doc.UpdatedAt)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM document_chunks WHERE document_id = $1::uuid`, doc.ID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *PGStore) ReplaceDocumentChunks(ctx context.Context, docID string, chunks []DocumentChunk, extractedText string) error {
@@ -143,14 +221,43 @@ func (s *PGStore) GetDocument(ctx context.Context, docID string) (*Document, err
 	err := s.pool.QueryRow(ctx, `
 		SELECT id::text, title, filename, mime_type, size_bytes, sha256_hash, status, error_message, chunk_count,
 		       uploaded_by::text, extracted_text, elevenlabs_doc_id, elevenlabs_synced_hash, elevenlabs_agent_id,
-		       elevenlabs_sync_status, elevenlabs_sync_error, created_at, updated_at
+		       elevenlabs_sync_status, elevenlabs_sync_error, origin, hosted_source_provider,
+		       hosted_source_agent_id, hosted_source_document_id, hosted_source_hash, created_at, updated_at
 		FROM documents WHERE id = $1::uuid
 	`, docID).Scan(
 		&d.ID, &d.Title, &d.Filename, &d.MimeType, &d.SizeBytes, &d.SHA256Hash,
 		&d.Status, &d.ErrorMessage, &d.ChunkCount, &d.UploadedBy, &d.ExtractedText,
 		&d.ElevenLabsDocID, &d.ElevenLabsSyncedHash, &d.ElevenLabsAgentID,
-		&d.ElevenLabsSyncStatus, &d.ElevenLabsSyncError, &d.CreatedAt, &d.UpdatedAt,
+		&d.ElevenLabsSyncStatus, &d.ElevenLabsSyncError, &d.Origin, &d.HostedSourceProvider,
+		&d.HostedSourceAgentID, &d.HostedSourceDocID, &d.HostedSourceHash, &d.CreatedAt, &d.UpdatedAt,
 	)
+	d.HasExtractedText = strings.TrimSpace(d.ExtractedText) != ""
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return d, err
+}
+
+func (s *PGStore) GetDocumentByHostedSource(
+	ctx context.Context,
+	provider, agentID, sourceDocID string,
+) (*Document, error) {
+	d := &Document{}
+	err := s.pool.QueryRow(ctx, `
+		SELECT id::text, title, filename, mime_type, size_bytes, sha256_hash, status, error_message, chunk_count,
+		       uploaded_by::text, extracted_text, elevenlabs_doc_id, elevenlabs_synced_hash, elevenlabs_agent_id,
+		       elevenlabs_sync_status, elevenlabs_sync_error, origin, hosted_source_provider,
+		       hosted_source_agent_id, hosted_source_document_id, hosted_source_hash, created_at, updated_at
+		FROM documents
+		WHERE hosted_source_provider = $1 AND hosted_source_agent_id = $2 AND hosted_source_document_id = $3
+	`, provider, agentID, sourceDocID).Scan(
+		&d.ID, &d.Title, &d.Filename, &d.MimeType, &d.SizeBytes, &d.SHA256Hash,
+		&d.Status, &d.ErrorMessage, &d.ChunkCount, &d.UploadedBy, &d.ExtractedText,
+		&d.ElevenLabsDocID, &d.ElevenLabsSyncedHash, &d.ElevenLabsAgentID,
+		&d.ElevenLabsSyncStatus, &d.ElevenLabsSyncError, &d.Origin, &d.HostedSourceProvider,
+		&d.HostedSourceAgentID, &d.HostedSourceDocID, &d.HostedSourceHash, &d.CreatedAt, &d.UpdatedAt,
+	)
+	d.HasExtractedText = strings.TrimSpace(d.ExtractedText) != ""
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -160,7 +267,9 @@ func (s *PGStore) GetDocument(ctx context.Context, docID string) (*Document, err
 func (s *PGStore) ListDocuments(ctx context.Context) ([]Document, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id::text, title, filename, mime_type, size_bytes, sha256_hash, status, error_message, chunk_count,
-		       uploaded_by::text, elevenlabs_doc_id, elevenlabs_synced_hash, elevenlabs_agent_id,
+		       uploaded_by::text, (extracted_text IS NOT NULL AND btrim(extracted_text) <> ''),
+		       elevenlabs_doc_id, elevenlabs_synced_hash, elevenlabs_agent_id, origin, hosted_source_provider,
+		       hosted_source_agent_id, hosted_source_document_id,
 		       elevenlabs_sync_status, elevenlabs_sync_error, created_at, updated_at
 		FROM documents ORDER BY created_at DESC
 	`)
@@ -174,8 +283,9 @@ func (s *PGStore) ListDocuments(ctx context.Context) ([]Document, error) {
 		var d Document
 		if err := rows.Scan(
 			&d.ID, &d.Title, &d.Filename, &d.MimeType, &d.SizeBytes, &d.SHA256Hash,
-			&d.Status, &d.ErrorMessage, &d.ChunkCount, &d.UploadedBy, &d.ElevenLabsDocID,
-			&d.ElevenLabsSyncedHash, &d.ElevenLabsAgentID, &d.ElevenLabsSyncStatus,
+			&d.Status, &d.ErrorMessage, &d.ChunkCount, &d.UploadedBy, &d.HasExtractedText, &d.ElevenLabsDocID,
+			&d.ElevenLabsSyncedHash, &d.ElevenLabsAgentID, &d.Origin, &d.HostedSourceProvider,
+			&d.HostedSourceAgentID, &d.HostedSourceDocID, &d.ElevenLabsSyncStatus,
 			&d.ElevenLabsSyncError, &d.CreatedAt, &d.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -190,11 +300,13 @@ func (s *PGStore) ListReadyDocumentsForHostedSync(ctx context.Context) ([]Docume
 		SELECT d.id::text, d.title, d.filename, d.mime_type, d.size_bytes, d.sha256_hash, d.status,
 		       d.error_message, d.chunk_count, d.uploaded_by::text, d.extracted_text,
 		       d.elevenlabs_doc_id, d.elevenlabs_synced_hash, d.elevenlabs_agent_id,
-		       d.elevenlabs_sync_status, d.elevenlabs_sync_error, d.created_at, d.updated_at,
+		       d.elevenlabs_sync_status, d.elevenlabs_sync_error, d.origin, d.hosted_source_provider,
+		       d.hosted_source_agent_id, d.hosted_source_document_id, d.hosted_source_hash,
+		       d.created_at, d.updated_at,
 		       COALESCE(dc.chunk_index, -1), COALESCE(dc.content, '')
 		FROM documents d
 		LEFT JOIN document_chunks dc ON dc.document_id = d.id
-		WHERE d.status = 'ready'
+		WHERE d.status = 'ready' AND d.origin = 'application'
 		ORDER BY d.created_at, d.id, dc.chunk_index
 	`)
 	if err != nil {
@@ -223,11 +335,13 @@ func (s *PGStore) ListReadyDocumentsForHostedSync(ctx context.Context) ([]Docume
 			&d.ID, &d.Title, &d.Filename, &d.MimeType, &d.SizeBytes, &d.SHA256Hash, &d.Status,
 			&d.ErrorMessage, &d.ChunkCount, &d.UploadedBy, &d.ExtractedText,
 			&d.ElevenLabsDocID, &d.ElevenLabsSyncedHash, &d.ElevenLabsAgentID,
-			&d.ElevenLabsSyncStatus, &d.ElevenLabsSyncError, &d.CreatedAt, &d.UpdatedAt,
+			&d.ElevenLabsSyncStatus, &d.ElevenLabsSyncError, &d.Origin, &d.HostedSourceProvider,
+			&d.HostedSourceAgentID, &d.HostedSourceDocID, &d.HostedSourceHash, &d.CreatedAt, &d.UpdatedAt,
 			&chunkIndex, &content,
 		); err != nil {
 			return nil, err
 		}
+		d.HasExtractedText = strings.TrimSpace(d.ExtractedText) != ""
 		if d.ID != currentID {
 			appendCurrent()
 			docs = append(docs, d)

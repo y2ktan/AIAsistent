@@ -30,6 +30,18 @@ func newMemRAGStore() *memRAGStore {
 func (m *memRAGStore) CreateDocument(_ context.Context, doc *Document) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if doc.Origin == "" {
+		doc.Origin = DocumentOriginApplication
+	}
+	if doc.HostedSourceDocID != "" {
+		for _, existing := range m.docs {
+			if existing.HostedSourceProvider == doc.HostedSourceProvider &&
+				existing.HostedSourceAgentID == doc.HostedSourceAgentID &&
+				existing.HostedSourceDocID == doc.HostedSourceDocID {
+				return ErrHostedSourceAlreadyImported
+			}
+		}
+	}
 	m.seq++
 	doc.ID = "doc-" + string(rune('0'+m.seq))
 	doc.CreatedAt = time.Now()
@@ -52,6 +64,58 @@ func (m *memRAGStore) UpdateDocumentStatus(_ context.Context, docID, status, err
 	return nil
 }
 
+func (m *memRAGStore) UpdateExtractedText(_ context.Context, docID, extractedText string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, ok := m.docs[docID]
+	if !ok {
+		return ErrNotFound
+	}
+	d.ExtractedText = extractedText
+	d.HasExtractedText = strings.TrimSpace(extractedText) != ""
+	return nil
+}
+
+func (m *memRAGStore) PrepareHostedImport(_ context.Context, doc *Document) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if doc.Origin != DocumentOriginHostedImport || doc.HostedSourceProvider == "" ||
+		doc.HostedSourceAgentID == "" || doc.HostedSourceDocID == "" {
+		return ErrInvalidHostedImport
+	}
+	for _, existing := range m.docs {
+		if existing.HostedSourceProvider != doc.HostedSourceProvider ||
+			existing.HostedSourceAgentID != doc.HostedSourceAgentID ||
+			existing.HostedSourceDocID != doc.HostedSourceDocID {
+			continue
+		}
+		doc.ID = existing.ID
+		doc.CreatedAt = existing.CreatedAt
+		doc.UpdatedAt = time.Now()
+		doc.ErrorMessage = ""
+		doc.ChunkCount = 0
+		doc.ExtractedText = ""
+		doc.HasExtractedText = false
+		doc.ElevenLabsDocID = ""
+		doc.ElevenLabsSyncedHash = ""
+		doc.ElevenLabsAgentID = ""
+		doc.ElevenLabsSyncStatus = "not_synced"
+		doc.ElevenLabsSyncError = ""
+		cp := *doc
+		m.docs[doc.ID] = &cp
+		delete(m.chunks, doc.ID)
+		return nil
+	}
+	m.seq++
+	doc.ID = "doc-" + string(rune('0'+m.seq))
+	doc.CreatedAt = time.Now()
+	doc.UpdatedAt = doc.CreatedAt
+	cp := *doc
+	m.docs[doc.ID] = &cp
+	delete(m.chunks, doc.ID)
+	return nil
+}
+
 func (m *memRAGStore) ReplaceDocumentChunks(_ context.Context, docID string, chunks []DocumentChunk, extractedText string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -64,6 +128,7 @@ func (m *memRAGStore) ReplaceDocumentChunks(_ context.Context, docID string, chu
 	d.ErrorMessage = ""
 	d.ChunkCount = len(chunks)
 	d.ExtractedText = extractedText
+	d.HasExtractedText = strings.TrimSpace(extractedText) != ""
 	d.ElevenLabsSyncStatus = "not_synced"
 	d.ElevenLabsSyncError = ""
 	return nil
@@ -95,6 +160,7 @@ func (m *memRAGStore) ReplaceFailedDocument(
 	doc.ErrorMessage = ""
 	doc.ChunkCount = len(chunks)
 	doc.ExtractedText = extractedText
+	doc.HasExtractedText = strings.TrimSpace(extractedText) != ""
 	doc.ElevenLabsSyncStatus = "not_synced"
 	doc.ElevenLabsSyncError = ""
 	return nil
@@ -119,7 +185,25 @@ func (m *memRAGStore) GetDocument(_ context.Context, docID string) (*Document, e
 		return nil, ErrNotFound
 	}
 	cp := *d
+	cp.HasExtractedText = strings.TrimSpace(cp.ExtractedText) != ""
 	return &cp, nil
+}
+
+func (m *memRAGStore) GetDocumentByHostedSource(
+	_ context.Context,
+	provider, agentID, sourceDocID string,
+) (*Document, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, doc := range m.docs {
+		if doc.HostedSourceProvider == provider && doc.HostedSourceAgentID == agentID &&
+			doc.HostedSourceDocID == sourceDocID {
+			cp := *doc
+			cp.HasExtractedText = strings.TrimSpace(cp.ExtractedText) != ""
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
 }
 
 func (m *memRAGStore) ListDocuments(_ context.Context) ([]Document, error) {
@@ -127,7 +211,9 @@ func (m *memRAGStore) ListDocuments(_ context.Context) ([]Document, error) {
 	defer m.mu.Unlock()
 	var out []Document
 	for _, d := range m.docs {
-		out = append(out, *d)
+		cp := *d
+		cp.HasExtractedText = strings.TrimSpace(cp.ExtractedText) != ""
+		out = append(out, cp)
 	}
 	return out, nil
 }
@@ -137,7 +223,7 @@ func (m *memRAGStore) ListReadyDocumentsForHostedSync(_ context.Context) ([]Docu
 	defer m.mu.Unlock()
 	var out []Document
 	for id, d := range m.docs {
-		if d.Status != "ready" {
+		if d.Status != "ready" || d.Origin != DocumentOriginApplication {
 			continue
 		}
 		cp := *d
@@ -363,6 +449,91 @@ func TestIngestRetrieveAndDelete(t *testing.T) {
 	stored, _ := store.GetDocument(context.Background(), failDoc.ID)
 	if stored.Status != "failed" || strings.Contains(stored.ErrorMessage, "secret1234567890") {
 		t.Fatalf("expected failed status with redacted error, got %+v", stored)
+	}
+	if !stored.HasExtractedText || stored.ExtractedText != "some text" {
+		t.Fatalf("expected extracted text to remain available for retry, got %+v", stored)
+	}
+	if err := svc.Reindex(context.Background(), failDoc.ID, emb); err != nil {
+		t.Fatalf("retrying indexing failed: %v", err)
+	}
+	retried, err := store.GetDocument(context.Background(), failDoc.ID)
+	if err != nil || retried.Status != "ready" || !retried.HasExtractedText {
+		t.Fatalf("expected retry to make retained text ready, doc=%+v err=%v", retried, err)
+	}
+}
+
+func TestDocumentOriginAndHostedSourceIdentity(t *testing.T) {
+	store := newMemRAGStore()
+	appDoc := &Document{Title: "Local", Filename: "local.txt", MimeType: "text/plain"}
+	if err := store.CreateDocument(context.Background(), appDoc); err != nil {
+		t.Fatal(err)
+	}
+	if appDoc.Origin != DocumentOriginApplication {
+		t.Fatalf("existing application document origin = %q", appDoc.Origin)
+	}
+
+	imported := &Document{
+		Title: "Hosted", Filename: "hosted.txt", MimeType: "text/plain",
+		Origin: DocumentOriginHostedImport, HostedSourceProvider: "elevenlabs",
+		HostedSourceAgentID: "agent-1", HostedSourceDocID: "kb-doc-1", HostedSourceHash: "content-hash",
+	}
+	if err := store.CreateDocument(context.Background(), imported); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.GetDocumentByHostedSource(context.Background(), "elevenlabs", "agent-1", "kb-doc-1")
+	if err != nil || loaded.ID != imported.ID || loaded.Origin != DocumentOriginHostedImport ||
+		loaded.HostedSourceHash != "content-hash" {
+		t.Fatalf("hosted provenance was not persisted: doc=%+v err=%v", loaded, err)
+	}
+
+	duplicate := &Document{
+		Title: "Duplicate", Filename: "duplicate.txt", MimeType: "text/plain",
+		Origin: DocumentOriginHostedImport, HostedSourceProvider: "elevenlabs",
+		HostedSourceAgentID: "agent-1", HostedSourceDocID: "kb-doc-1",
+	}
+	if err := store.CreateDocument(context.Background(), duplicate); !errors.Is(err, ErrHostedSourceAlreadyImported) {
+		t.Fatalf("duplicate hosted identity was accepted: %v", err)
+	}
+}
+
+func TestImportHostedTextRefreshesIdentityAndCanRetryIndexing(t *testing.T) {
+	store := newMemRAGStore()
+	svc := NewService(store, DefaultMaxUploadBytes)
+	doc, err := svc.ImportHostedText(
+		context.Background(), "Hosted policy", "Initial hosted content.",
+		"elevenlabs", "agent-1", "kb-doc-1", &mockEmbedder{},
+	)
+	if err != nil || doc.Status != "ready" || doc.Origin != DocumentOriginHostedImport {
+		t.Fatalf("hosted import failed: doc=%+v err=%v", doc, err)
+	}
+
+	refreshed, err := svc.ImportHostedText(
+		context.Background(), "Updated hosted policy", "Updated remote content.",
+		"elevenlabs", "agent-1", "kb-doc-1", &mockEmbedder{},
+	)
+	if err != nil || refreshed.ID != doc.ID || refreshed.Title != "Updated hosted policy" ||
+		refreshed.ExtractedText != "Updated remote content." || refreshed.HostedSourceHash == doc.HostedSourceHash {
+		t.Fatalf("re-import did not refresh the existing local snapshot: doc=%+v err=%v", refreshed, err)
+	}
+	docs, err := svc.List(context.Background())
+	if err != nil || len(docs) != 1 {
+		t.Fatalf("re-import created a duplicate local record: docs=%+v err=%v", docs, err)
+	}
+
+	failed, err := svc.ImportHostedText(
+		context.Background(), "Failed import", "Retained text for later indexing.",
+		"elevenlabs", "agent-1", "kb-doc-2", &mockEmbedder{fail: true},
+	)
+	if err == nil || failed == nil || failed.Status != "failed" ||
+		!failed.HasExtractedText || failed.ExtractedText != "Retained text for later indexing." {
+		t.Fatalf("embedding failure did not preserve a retryable import: doc=%+v err=%v", failed, err)
+	}
+	if err := svc.Reindex(context.Background(), failed.ID, &mockEmbedder{}); err != nil {
+		t.Fatalf("retrying failed hosted import failed: %v", err)
+	}
+	retried, err := svc.GetDocument(context.Background(), failed.ID)
+	if err != nil || retried.Status != "ready" {
+		t.Fatalf("hosted import retry did not become ready: doc=%+v err=%v", retried, err)
 	}
 }
 

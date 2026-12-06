@@ -54,10 +54,21 @@ interface DocRecord {
   sizeBytes: number;
   status: "processing" | "ready" | "failed";
   errorMessage?: string;
+  hasExtractedText: boolean;
   elevenLabsSyncStatus?: "synced" | "indexing" | "failed" | "not_synced";
   elevenLabsSyncError?: string;
   chunkCount: number;
   createdAt: string;
+}
+
+interface HostedKnowledgeBaseDocument {
+  id: string;
+  name: string;
+  type: string;
+  imported: boolean;
+  localDocumentId?: string;
+  localStatus?: string;
+  localHasExtractedText: boolean;
 }
 
 interface AgentConfig {
@@ -200,12 +211,19 @@ export default function AdminPage() {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<RAGTransferProgress | null>(null);
   const [replacingDocId, setReplacingDocId] = useState<string | null>(null);
+  const [reindexingDocId, setReindexingDocId] = useState<string | null>(null);
   const [replacementProgress, setReplacementProgress] = useState<
     (RAGTransferProgress & { docId: string }) | null
   >(null);
   const [syncingDocId, setSyncingDocId] = useState<string | null>(null);
   const [syncingHosted, setSyncingHosted] = useState(false);
   const [savedHostedPolicy, setSavedHostedPolicy] = useState({ rag: true, skills: true });
+  const [hostedKnowledgeBaseDocs, setHostedKnowledgeBaseDocs] = useState<HostedKnowledgeBaseDocument[]>([]);
+  const [selectedHostedDocumentIDs, setSelectedHostedDocumentIDs] = useState<string[]>([]);
+  const [loadingHostedKnowledgeBase, setLoadingHostedKnowledgeBase] = useState(false);
+  const [hostedKnowledgeBaseError, setHostedKnowledgeBaseError] = useState("");
+  const [hostedImportErrors, setHostedImportErrors] = useState<Record<string, string>>({});
+  const [importingHostedDocumentID, setImportingHostedDocumentID] = useState<string | null>(null);
 
   // Agent config state
   const [cfg, setCfg] = useState<AgentConfig>({
@@ -406,6 +424,112 @@ export default function AdminPage() {
     }
   }
 
+  async function loadHostedKnowledgeBaseDocuments() {
+    setLoadingHostedKnowledgeBase(true);
+    setHostedKnowledgeBaseError("");
+    try {
+      const result = await apiFetch<{ documents: HostedKnowledgeBaseDocument[] }>(
+        "/api/v1/admin/hosted-documents",
+      );
+      const documents = result.documents || [];
+      setHostedKnowledgeBaseDocs(documents);
+      setSelectedHostedDocumentIDs((current) =>
+        current.filter((id) => documents.some((document) => document.id === id))
+      );
+    } catch (err) {
+      setHostedKnowledgeBaseError(
+        err instanceof Error ? err.message : "Failed to discover hosted Knowledge Base documents",
+      );
+    } finally {
+      setLoadingHostedKnowledgeBase(false);
+    }
+  }
+
+  async function importSelectedHostedDocuments(documentIDs = selectedHostedDocumentIDs) {
+    const selected = [...documentIDs];
+    if (selected.length === 0 || importingHostedDocumentID !== null) return;
+    let importedCount = 0;
+    let failedCount = 0;
+    for (const id of selected) {
+      setImportingHostedDocumentID(id);
+      setHostedImportErrors((current) => ({ ...current, [id]: "" }));
+      try {
+        const result = await apiFetch<{ document: DocRecord; warning?: string }>(
+          `/api/v1/admin/hosted-documents/${id}/import`,
+          { method: "POST", body: "{}" },
+        );
+        setHostedKnowledgeBaseDocs((current) => current.map((document) =>
+          document.id === id
+            ? {
+                ...document,
+                imported: true,
+                localDocumentId: result.document.id,
+                localStatus: result.document.status,
+                localHasExtractedText: result.document.hasExtractedText,
+              }
+            : document
+        ));
+        setDocs((current) => current.some((document) => document.id === result.document.id)
+          ? current.map((document) => document.id === result.document.id ? result.document : document)
+          : [result.document, ...current]);
+        if (result.warning) {
+          failedCount++;
+          setHostedImportErrors((current) => ({ ...current, [id]: result.warning || "" }));
+        } else {
+          importedCount++;
+        }
+      } catch (err) {
+        failedCount++;
+        setHostedImportErrors((current) => ({
+          ...current,
+          [id]: err instanceof Error ? err.message : "Hosted document import failed",
+        }));
+      } finally {
+        setImportingHostedDocumentID(null);
+      }
+    }
+    setSelectedHostedDocumentIDs((current) => current.filter((id) => !selected.includes(id)));
+    if (failedCount > 0) {
+      setNotice({ type: "err", text: `${failedCount} hosted document import(s) need attention.` });
+    } else if (importedCount > 0) {
+      setNotice({ type: "ok", text: `${importedCount} hosted document(s) imported locally.` });
+    }
+  }
+
+  async function retryHostedDocumentIndexing(document: HostedKnowledgeBaseDocument) {
+    if (!document.localDocumentId) return;
+    setImportingHostedDocumentID(document.id);
+    setHostedImportErrors((current) => ({ ...current, [document.id]: "" }));
+    try {
+      const result = await apiFetch<{ document: DocRecord; warning?: string }>(
+        `/api/v1/admin/documents/${document.localDocumentId}/reindex`,
+        { method: "POST", body: "{}" },
+      );
+      setDocs((current) => current.map((item) =>
+        item.id === result.document.id ? result.document : item
+      ));
+      setHostedKnowledgeBaseDocs((current) => current.map((item) =>
+        item.id === document.id
+          ? {
+              ...item,
+              localStatus: result.document.status,
+              localHasExtractedText: result.document.hasExtractedText,
+            }
+          : item
+      ));
+      if (result.warning) {
+        setHostedImportErrors((current) => ({ ...current, [document.id]: result.warning || "" }));
+      }
+    } catch (err) {
+      setHostedImportErrors((current) => ({
+        ...current,
+        [document.id]: err instanceof Error ? err.message : "Hosted document indexing retry failed",
+      }));
+    } finally {
+      setImportingHostedDocumentID(null);
+    }
+  }
+
   async function handleSyncHostedDocuments() {
     setSyncingHosted(true);
     setNotice(null);
@@ -538,6 +662,23 @@ export default function AdminPage() {
     } finally {
       await loadAll();
       setSyncingDocId(null);
+    }
+  }
+
+  async function reindexDocument(docId: string) {
+    setReindexingDocId(docId);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/v1/admin/documents/${docId}/reindex`, {
+        method: "POST",
+        body: "{}",
+      });
+      setNotice({ type: "ok", text: "Document indexing completed." });
+    } catch (err) {
+      setNotice({ type: "err", text: err instanceof Error ? err.message : "Document indexing failed" });
+    } finally {
+      await loadAll();
+      setReindexingDocId(null);
     }
   }
 
@@ -1020,7 +1161,12 @@ export default function AdminPage() {
             return (
               <button
                 key={t.id}
-                onClick={() => setTab(t.id)}
+                onClick={() => {
+                  setTab(t.id);
+                  if (t.id === "rag" && cfg.mode === "elevenlabs_agent") {
+                    void loadHostedKnowledgeBaseDocuments();
+                  }
+                }}
                 className={`flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition ${
                   active
                     ? "border border-cyan-400/40 bg-cyan-500/15 text-cyan-200"
@@ -1170,6 +1316,102 @@ export default function AdminPage() {
                 </button>
               </div>
             )}
+            {cfg.mode === "elevenlabs_agent" && (
+              <section className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/40 p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">Import from hosted Knowledge Base</h3>
+                    <p className="mt-1 max-w-3xl text-xs leading-relaxed text-slate-400">
+                      Only documents attached to the configured agent are listed. Imports are local snapshots;
+                      selecting an imported document again refreshes the same local record.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void loadHostedKnowledgeBaseDocuments()}
+                      disabled={loadingHostedKnowledgeBase || importingHostedDocumentID !== null}
+                      className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {loadingHostedKnowledgeBase ? "Loading..." : "Refresh list"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void importSelectedHostedDocuments()}
+                      disabled={selectedHostedDocumentIDs.length === 0 || importingHostedDocumentID !== null}
+                      className="rounded-lg bg-cyan-700 px-3 py-2 text-xs font-medium text-white hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {importingHostedDocumentID ? "Processing selected..." : "Import / refresh selected"}
+                    </button>
+                  </div>
+                </div>
+                {hostedKnowledgeBaseError && (
+                  <p role="alert" className="text-xs text-rose-300">{hostedKnowledgeBaseError}</p>
+                )}
+                {loadingHostedKnowledgeBase ? (
+                  <p className="text-xs text-slate-400">Loading documents attached to the hosted agent...</p>
+                ) : hostedKnowledgeBaseDocs.length === 0 ? (
+                  <p className="text-xs text-slate-400">No importable documents are attached to the configured agent.</p>
+                ) : (
+                  <div className="divide-y divide-slate-800/70">
+                    {hostedKnowledgeBaseDocs.map((document) => {
+                      const importing = importingHostedDocumentID === document.id;
+                      const canRetryIndexing = document.imported &&
+                        document.localStatus === "failed" && document.localHasExtractedText;
+                      return (
+                        <div key={document.id} className="flex flex-wrap items-center gap-3 py-3">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select hosted document ${document.name}`}
+                            checked={selectedHostedDocumentIDs.includes(document.id)}
+                            disabled={importingHostedDocumentID !== null || loadingHostedKnowledgeBase}
+                            onChange={(event) => setSelectedHostedDocumentIDs((current) =>
+                              event.target.checked
+                                ? [...current, document.id]
+                                : current.filter((id) => id !== document.id)
+                            )}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-sm font-medium text-white">{document.name}</div>
+                            <div className="text-xs text-slate-500">{document.type}</div>
+                          </div>
+                          <div className="text-xs text-slate-300">
+                            {importing
+                              ? "Importing / indexing..."
+                              : document.imported
+                                ? `Already imported · ${document.localStatus || "unknown"}`
+                                : "Available to import"}
+                          </div>
+                          {document.imported && document.localDocumentId && (
+                            <button
+                              type="button"
+                              onClick={() => canRetryIndexing
+                                ? void retryHostedDocumentIndexing(document)
+                                : void importSelectedHostedDocuments([document.id])}
+                              disabled={importingHostedDocumentID !== null || loadingHostedKnowledgeBase}
+                              className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              {importing
+                                ? "Working..."
+                                : canRetryIndexing
+                                  ? "Retry indexing"
+                                  : "Re-import snapshot"}
+                            </button>
+                          )}
+                          {hostedImportErrors[document.id] && (
+                            <p role="alert" className="basis-full pl-7 text-xs text-rose-300">
+                              {hostedImportErrors[document.id]}
+                              {document.imported && !document.localHasExtractedText &&
+                                " Re-import the hosted source to retrieve its content again."}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            )}
             <label
               onDragOver={(e: DragEvent) => e.preventDefault()}
               onDrop={(e: DragEvent) => {
@@ -1226,9 +1468,9 @@ export default function AdminPage() {
                         {d.errorMessage && (
                           <p className="mt-1 text-xs text-rose-300">{d.errorMessage}</p>
                         )}
-                        {d.status === "failed" && d.filename.toLowerCase().endsWith(".pdf") && (
+                        {d.status === "failed" && !d.hasExtractedText && (
                           <p className="mt-1 text-xs text-slate-400">
-                            The original PDF is not retained. Upload a corrected PDF to reprocess this record.
+                            No extracted text was retained. Upload this source again to reprocess it.
                           </p>
                         )}
                       </td>
@@ -1260,6 +1502,17 @@ export default function AdminPage() {
                       <td className="px-4 py-3 text-slate-300">{d.chunkCount}</td>
                       <td className="px-4 py-3 text-right">
                         <div className="flex items-center justify-end gap-2">
+                          {d.status === "failed" && d.hasExtractedText && (
+                            <button
+                              type="button"
+                              onClick={() => void reindexDocument(d.id)}
+                              disabled={reindexingDocId !== null}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {reindexingDocId === d.id && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                              {reindexingDocId === d.id ? "Retrying..." : "Retry indexing"}
+                            </button>
+                          )}
                           {d.status === "failed" && d.filename.toLowerCase().endsWith(".pdf") && (
                             <div className="flex flex-col items-end">
                               <label className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800 ${replacingDocId ? "pointer-events-none opacity-50" : ""}`}>
@@ -1458,19 +1711,20 @@ export default function AdminPage() {
                     className="w-full rounded-xl border border-slate-700/60 bg-slate-950/70 px-3 py-2 text-sm text-white" />
                 </div>
               )}
-              <fieldset disabled={cfg.mode === "elevenlabs_agent"} className={cfg.mode === "elevenlabs_agent" ? "hidden" : "contents"}>
               <div>
-                <label className="mb-1 block text-xs uppercase text-slate-400">
-                  Provider API Key (Write-Only {cfg.apiKeyPreview ? `• Current: ${cfg.apiKeyPreview}` : ""})
+                <label htmlFor="provider-api-key" className="mb-1 block text-xs uppercase text-slate-400">
+                    Provider API Key (Write-Only {cfg.apiKeyPreview ? `• Current: ${cfg.apiKeyPreview}` : ""})
                 </label>
                 <input
-                  type="password"
-                  value={newApiKey}
-                  onChange={(e) => setNewApiKey(e.target.value)}
-                  placeholder={cfg.apiKeyPreview || "Enter new API key (leave blank to keep existing)"}
-                  className="w-full rounded-xl border border-slate-700/60 bg-slate-950/70 px-3 py-2 text-sm text-white"
+                    id="provider-api-key"
+                    type="password"
+                    value={newApiKey}
+                    onChange={(e) => setNewApiKey(e.target.value)}
+                    placeholder={cfg.apiKeyPreview || "Enter new API key (leave blank to keep existing)"}
+                    className="w-full rounded-xl border border-slate-700/60 bg-slate-950/70 px-3 py-2 text-sm text-white"
                 />
               </div>
+              <fieldset disabled={cfg.mode === "elevenlabs_agent"} className={cfg.mode === "elevenlabs_agent" ? "hidden" : "contents"}>
               <div>
                 <label className="mb-1 block text-xs uppercase text-slate-400">
                   Cascaded Speech Provider
@@ -1621,10 +1875,12 @@ export default function AdminPage() {
                   ) : null}
                 </>
               )}
+              </fieldset>
 
               <div>
-                <label className="mb-1 block text-xs uppercase text-slate-400">Embedding Base URL</label>
+                <label htmlFor="embedding-base-url" className="mb-1 block text-xs uppercase text-slate-400">Embedding Base URL</label>
                 <input
+                  id="embedding-base-url"
                   type="url"
                   value={cfg.embeddingBaseUrl}
                   onChange={(e) => setCfg({ ...cfg, embeddingBaseUrl: e.target.value })}
@@ -1633,15 +1889,15 @@ export default function AdminPage() {
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs uppercase text-slate-400">Embedding Model</label>
+                <label htmlFor="embedding-model" className="mb-1 block text-xs uppercase text-slate-400">Embedding Model</label>
                 <input
+                  id="embedding-model"
                   type="text"
                   value={cfg.embeddingModel}
                   onChange={(e) => setCfg({ ...cfg, embeddingModel: e.target.value })}
                   className="w-full rounded-xl border border-slate-700/60 bg-slate-950/70 px-3 py-2 text-sm text-white"
                 />
               </div>
-              </fieldset>
             </div>
 
             <div>

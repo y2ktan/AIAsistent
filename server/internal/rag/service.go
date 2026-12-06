@@ -67,7 +67,11 @@ func (s *Service) IngestWithProgress(
 	}
 
 	if err := s.indexDocumentData(ctx, doc, docType, data, embedder, progress); err != nil {
-		return doc, err
+		updated, loadErr := s.store.GetDocument(ctx, doc.ID)
+		if loadErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("failed to reload document after indexing failure: %w", loadErr))
+		}
+		return updated, err
 	}
 	updated, err := s.store.GetDocument(ctx, doc.ID)
 	if err != nil {
@@ -186,12 +190,24 @@ func (s *Service) ReindexWithText(ctx context.Context, docID string, embedder Em
 
 func (s *Service) reindexWithText(ctx context.Context, docID string, embedder Embedder, chunksText []string, extractedText string) error {
 	if embedder == nil {
-		_ = s.store.UpdateDocumentStatus(ctx, docID, "failed", "embedding provider not configured", 0)
-		return errors.New("embedding provider not configured")
+		err := errors.New("embedding provider not configured")
+		if updateErr := s.store.UpdateDocumentStatus(ctx, docID, "failed", err.Error(), 0); updateErr != nil {
+			return errors.Join(err, fmt.Errorf("failed to record indexing failure: %w", updateErr))
+		}
+		return err
 	}
 	vecs, err := embedder.Embed(ctx, chunksText)
 	if err != nil {
-		_ = s.store.UpdateDocumentStatus(ctx, docID, "failed", security.RedactString(err.Error()), 0)
+		if updateErr := s.store.UpdateDocumentStatus(ctx, docID, "failed", security.RedactString(err.Error()), 0); updateErr != nil {
+			return errors.Join(err, fmt.Errorf("failed to record indexing failure: %w", updateErr))
+		}
+		return err
+	}
+	if len(vecs) != len(chunksText) {
+		err = errors.New("embedding provider returned an invalid vector count")
+		if updateErr := s.store.UpdateDocumentStatus(ctx, docID, "failed", err.Error(), 0); updateErr != nil {
+			return errors.Join(err, fmt.Errorf("failed to record indexing failure: %w", updateErr))
+		}
 		return err
 	}
 	var dbChunks []DocumentChunk
@@ -223,6 +239,49 @@ func (s *Service) Reindex(ctx context.Context, docID string, embedder Embedder) 
 	return s.reindexWithText(ctx, docID, embedder, texts, doc.ExtractedText)
 }
 
+func (s *Service) ImportHostedText(
+	ctx context.Context,
+	title, text, provider, agentID, sourceDocID string,
+	embedder Embedder,
+) (*Document, error) {
+	title = strings.TrimSpace(title)
+	text = strings.TrimSpace(text)
+	if title == "" || text == "" || provider == "" || agentID == "" || sourceDocID == "" {
+		return nil, errors.New("hosted document import is missing required content or provenance")
+	}
+	hash := sha256.Sum256([]byte(text))
+	hashText := hex.EncodeToString(hash[:])
+	doc := &Document{
+		Title: title, Filename: "hosted-import.txt", MimeType: "text/plain",
+		SizeBytes: int64(len(text)), SHA256Hash: hashText, Status: "processing",
+		Origin: DocumentOriginHostedImport, HostedSourceProvider: provider,
+		HostedSourceAgentID: agentID, HostedSourceDocID: sourceDocID, HostedSourceHash: hashText,
+	}
+	if err := s.store.PrepareHostedImport(ctx, doc); err != nil {
+		return nil, err
+	}
+	if err := s.store.UpdateExtractedText(ctx, doc.ID, text); err != nil {
+		return nil, fmt.Errorf("failed to persist imported text: %w", err)
+	}
+	chunks := ChunkText(text, 2400, 360)
+	chunkTexts := make([]string, len(chunks))
+	for i, chunk := range chunks {
+		chunkTexts[i] = chunk.Content
+	}
+	if err := s.reindexWithText(ctx, doc.ID, embedder, chunkTexts, text); err != nil {
+		updated, loadErr := s.store.GetDocument(ctx, doc.ID)
+		if loadErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("failed to reload imported document after indexing failure: %w", loadErr))
+		}
+		return updated, err
+	}
+	updated, err := s.store.GetDocument(ctx, doc.ID)
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
 func reportProgress(progress ProgressFunc, phase string, percentage int) {
 	if progress != nil {
 		progress(Progress{Phase: phase, Percentage: percentage})
@@ -251,6 +310,9 @@ func (s *Service) indexDocumentData(
 		return ErrExtractionFailed
 	}
 	reportProgress(progress, "chunking", 35)
+	if err := s.store.UpdateExtractedText(ctx, doc.ID, text); err != nil {
+		return fmt.Errorf("failed to persist extracted text: %w", err)
+	}
 
 	if embedder == nil {
 		_ = s.store.UpdateDocumentStatus(ctx, doc.ID, "failed", "embedding provider not configured", 0)
@@ -302,6 +364,13 @@ func (s *Service) List(ctx context.Context) ([]Document, error) {
 
 func (s *Service) GetDocument(ctx context.Context, docID string) (*Document, error) {
 	return s.store.GetDocument(ctx, docID)
+}
+
+func (s *Service) GetDocumentByHostedSource(
+	ctx context.Context,
+	provider, agentID, sourceDocID string,
+) (*Document, error) {
+	return s.store.GetDocumentByHostedSource(ctx, provider, agentID, sourceDocID)
 }
 
 func (s *Service) ListReadyDocumentsForHostedSync(ctx context.Context) ([]Document, error) {

@@ -90,6 +90,11 @@ func (s *Server) Router() http.Handler {
 	mux.Handle("POST /api/v1/admin/documents/{id}/sync", admin(s.HandleSyncHostedDocument))
 	mux.Handle("POST /api/v1/admin/documents/{id}/reindex", admin(s.HandleReindexDocument))
 	mux.Handle("DELETE /api/v1/admin/documents/{id}", admin(s.HandleDeleteDocument))
+	mux.Handle("GET /api/v1/admin/hosted-documents", admin(s.HandleListHostedKnowledgeBaseDocuments))
+	mux.Handle("GET /api/v1/admin/hosted-documents/{id}/content", admin(s.HandleGetHostedKnowledgeBaseDocumentContent))
+	mux.Handle("POST /api/v1/admin/hosted-documents/{id}/import",
+		auth.RateLimitMiddleware(uploadLimiter, auth.ClientIP)(admin(s.HandleImportHostedKnowledgeBaseDocument)),
+	)
 
 	mux.Handle("GET /api/v1/admin/skills", admin(s.HandleListAgentSkills))
 	mux.Handle("POST /api/v1/admin/skills",
