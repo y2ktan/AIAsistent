@@ -126,6 +126,9 @@ vi.mock("@/lib/api-client", () => ({
           assistantName: body.assistantName,
           wakeAliases: body.wakeAliases,
           audioFocusEnabled: body.audioFocusEnabled,
+          embeddingBaseUrl: body.embeddingBaseUrl,
+          embeddingModel: body.embeddingModel,
+          embeddingDim: body.embeddingDim,
           elevenLabsRagSyncEnabled: body.elevenLabsRagSyncEnabled,
           elevenLabsAgentSkillsSyncEnabled: body.elevenLabsAgentSkillsSyncEnabled,
         },
@@ -688,13 +691,34 @@ describe("admin form autofill settings", () => {
     const instructions = container.querySelector<HTMLTextAreaElement>("#system-instructions");
     expect(instructions?.disabled).toBe(false);
     expect(instructions?.value).toBe("Retained backend prompt");
+
+    const setInputValue = (input: HTMLInputElement, value: string) => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const embeddingBaseURL = container.querySelector<HTMLInputElement>("#embedding-base-url")!;
+    const embeddingModel = container.querySelector<HTMLInputElement>("#embedding-model")!;
+    const providerKey = container.querySelector<HTMLInputElement>("#provider-api-key")!;
+    expect(embeddingBaseURL.disabled).toBe(false);
+    expect(embeddingModel.disabled).toBe(false);
+    expect(providerKey.disabled).toBe(false);
+    await act(async () => {
+      setInputValue(embeddingBaseURL, "http://host.docker.internal:11434/v1");
+      setInputValue(embeddingModel, "nomic-embed-text");
+      setInputValue(providerKey, "ollama");
+    });
+
     await act(async () => container.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(mcpMocks.agentConfigSaves[0]).toMatchObject({
       mode: "elevenlabs_agent", elevenLabsAgentId: "agent_fixture", elevenLabsApiKey: "",
-      apiKey: "", embeddingBaseUrl: "https://embed.example/v1", embeddingModel: "embed-model",
+      apiKey: "ollama", embeddingBaseUrl: "http://host.docker.internal:11434/v1", embeddingModel: "nomic-embed-text",
       speechProvider: "elevenlabs", llmModel: "retained-model",
       llmBaseUrl: "https://llm.example/v1", systemInstructions: "Retained backend prompt",
     });
+    expect(embeddingBaseURL.value).toBe("http://host.docker.internal:11434/v1");
+    expect(embeddingModel.value).toBe("nomic-embed-text");
+    expect(providerKey.value).toBe("");
     expect(container.textContent).toContain("dashboard owns the LLM");
     expect(container.textContent).toContain("independently optional and enabled by default");
     expect(container.textContent).toContain("supported workflow and server-side tools");

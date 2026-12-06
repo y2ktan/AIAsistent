@@ -584,7 +584,7 @@ func TestHostedConfigPreservesInactiveSettings(t *testing.T) {
 	beforeKey := append([]byte(nil), store.agentCfg.ElevenLabsAPIKeyCiphertext...)
 	store.agentCfg.EmbeddingBaseURL = "https://old-embed.example/v1"
 	store.agentCfg.EmbeddingModel = "old-embedding-model"
-	response := hostedAPIRequest(router, cookie, http.MethodPut, "/api/v1/admin/agent-config", `{"mode":"elevenlabs_agent","elevenLabsAgentId":"agent_fixture","systemInstructions":"Answer with the synchronized application policy.","embeddingBaseUrl":"https://ollama.example/v1","embeddingModel":"nomic-embed-text"}`)
+	response := hostedAPIRequest(router, cookie, http.MethodPut, "/api/v1/admin/agent-config", `{"mode":"elevenlabs_agent","elevenLabsAgentId":"agent_fixture","systemInstructions":"Answer with the synchronized application policy.","embeddingBaseUrl":"https://ollama.example/v1","embeddingModel":"nomic-embed-text","apiKey":"ollama-local-key"}`)
 	if response.Code != http.StatusOK {
 		t.Fatalf("activation failed: %d %s", response.Code, response.Body.String())
 	}
@@ -593,6 +593,14 @@ func TestHostedConfigPreservesInactiveSettings(t *testing.T) {
 	}
 	if store.agentCfg.EmbeddingBaseURL != "https://ollama.example/v1" || store.agentCfg.EmbeddingModel != "nomic-embed-text" {
 		t.Fatalf("hosted save did not persist submitted embedding settings: baseURL=%q model=%q", store.agentCfg.EmbeddingBaseURL, store.agentCfg.EmbeddingModel)
+	}
+	embeddingKey, err := security.NewVault(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedEmbeddingKey, err := embeddingKey.Decrypt(store.agentCfg.APIKeyCiphertext)
+	if err != nil || savedEmbeddingKey != "ollama-local-key" {
+		t.Fatalf("hosted save did not persist provider key encrypted: key=%q err=%v", savedEmbeddingKey, err)
 	}
 	if store.agentCfg.SystemInstructions != "Answer with the synchronized application policy." {
 		t.Fatal("hosted activation did not save updated system instructions")
