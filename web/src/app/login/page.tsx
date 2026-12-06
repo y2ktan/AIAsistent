@@ -83,7 +83,7 @@ export default function LoginPage() {
             )}
           </div>
           <h1 className="text-2xl font-semibold tracking-tight text-white">
-            {needsBootstrap ? "Initialize Aegis Voice" : "Sign in to Aegis Voice"}
+            {needsBootstrap ? "Initialize My Voice" : "Sign in to My Voice"}
           </h1>
           <p className="mt-1.5 text-sm text-slate-400">
             {needsBootstrap

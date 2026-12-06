@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Aegis Voice — Multimodal AI Assistant",
-  description: "Secure WebRTC Voice & Vision AI Assistant with RAG Grounding",
+  title: "My Voice — Multimodal AI Assistant",
+  description: "Your personal voice and vision AI assistant, securely grounded with RAG.",
 };
 
 export default function RootLayout({

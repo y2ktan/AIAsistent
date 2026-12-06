@@ -176,15 +176,58 @@ The system SHALL, when the user speaks a language that is unsupported or has no 
 - **THEN** the assistant again tells the user it cannot reply in that language
 
 ### Requirement: Hosted language-policy boundary
-Application-managed language selection, default-language resolution, per-language voice assignment, and unsupported-language notices SHALL apply to existing backend modes only. Hosted sessions SHALL use dashboard-managed language and voice settings without applying the application's runtime language policy or promising identical language coverage.
+Runtime language selection and unsupported-language notices SHALL apply only to backend modes. Hosted sessions SHALL use hosted language support and the synchronized default as fallback guidance without restricting supported replies. They SHALL apply configured per-language voices, falling back to the configured default voice or dashboard voice; backend notices SHALL NOT be injected.
+
+#### Scenario: Hosted reply uses its configured language voice
+- **WHEN** a hosted reply is in a language with an ElevenLabs voice assigned in the application
+- **THEN** the hosted reply uses that language's configured voice instead of the dashboard voice
 
 #### Scenario: Hosted voice differs from saved local voice
-- **WHEN** the dashboard agent has a different voice or language configuration from the application's saved language table
-- **THEN** the hosted session uses the dashboard configuration without sending local voices as overrides
+- **WHEN** the hosted agent's dashboard voice differs from the application's saved voice for the reply language
+- **THEN** the hosted reply uses the application's language-specific voice when configured, and otherwise retains the dashboard voice unless the configured default-language voice is available
+
+#### Scenario: Hosted reply has no language-specific voice
+- **WHEN** a hosted reply is in a supported language without an assigned ElevenLabs voice and the default language has one
+- **THEN** the hosted reply uses the configured default-language voice
+
+#### Scenario: No application voice is configured
+- **WHEN** neither the reply language nor the configured default language has an assigned ElevenLabs voice
+- **THEN** the hosted agent's existing dashboard voice is retained
+
+#### Scenario: Hosted language differs from the configured default
+- **WHEN** a user speaks a language supported by the hosted agent that differs from the application's saved default language
+- **THEN** the hosted agent replies in that supported language and uses its configured language voice when one is assigned
 
 #### Scenario: Unsupported language in hosted mode
 - **WHEN** a user speaks a language to the hosted agent
-- **THEN** the agent's configured language behavior applies without the application injecting its default-language or once-per-session fallback notice
+- **THEN** the hosted agent may use the synchronized default-language preference without the application injecting its backend once-per-session notice
+
+#### Scenario: Administrator changes the default while hosted mode is active
+- **WHEN** an administrator saves a different default language while `elevenlabs_agent` mode is active
+- **THEN** the hosted agent receives the new default as its preferred fallback and continues to reply in other supported languages when appropriate
+
+#### Scenario: Default changes while hosted mode is inactive
+- **WHEN** an administrator changes the default while a hosted agent is configured but the application is in cascaded or realtime mode
+- **THEN** the configured hosted agent is not updated
+
+#### Scenario: Hosted language synchronization fails
+- **WHEN** valid language settings are saved while hosted mode is active but the hosted default-language update fails or cannot be verified
+- **THEN** the application keeps the saved local settings and clearly reports that hosted synchronization failed so the administrator can retry
+
+#### Scenario: Other hosted settings remain provider-managed
+- **WHEN** the application applies configured language voices and default-language guidance to a hosted session
+- **THEN** the agent's dashboard-managed model, turn-taking, interruption, and other unrelated settings remain unchanged
+
+### Requirement: Per-language hosted greeting configuration
+The system SHALL let administrators save optional opening greeting text for each supported voice language, and SHALL allow a greeting to be left blank.
+
+#### Scenario: Administrator saves a greeting for a language
+- **WHEN** an administrator saves a non-empty opening greeting for a supported language
+- **THEN** the greeting is retained for use by subsequent hosted sessions
+
+#### Scenario: Administrator leaves a language greeting blank
+- **WHEN** an administrator saves voice-language settings with an empty greeting for a supported language
+- **THEN** the empty greeting is accepted and does not prevent saving the language settings
 
 ### Requirement: Local language configuration survives hosted selection
 Selecting hosted mode SHALL NOT alter the application's saved supported languages, default language, or either provider's voice assignments. Hosted activation SHALL NOT require a local default-language voice. Editing retained local settings SHALL preserve their existing invariants for later backend sessions.
