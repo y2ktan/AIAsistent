@@ -1210,7 +1210,6 @@ func (s *Server) updateAgentConfig(w http.ResponseWriter, r *http.Request) {
 			rec.STTBaseURL, rec.STTModel = existing.STTBaseURL, existing.STTModel
 			rec.LLMBaseURL, rec.LLMModel = existing.LLMBaseURL, existing.LLMModel
 			rec.TTSBaseURL, rec.TTSModel, rec.TTSVoice = existing.TTSBaseURL, existing.TTSModel, existing.TTSVoice
-			rec.EmbeddingBaseURL, rec.EmbeddingModel, rec.EmbeddingDim = existing.EmbeddingBaseURL, existing.EmbeddingModel, existing.EmbeddingDim
 			rec.RAGTopK, rec.RAGMinSimilarity = existing.RAGTopK, existing.RAGMinSimilarity
 			rec.SpeechProvider = existing.SpeechProvider
 			rec.ElevenLabsSTTModel, rec.ElevenLabsTTSModel = existing.ElevenLabsSTTModel, existing.ElevenLabsTTSModel

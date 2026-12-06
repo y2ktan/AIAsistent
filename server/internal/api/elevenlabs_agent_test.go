@@ -582,12 +582,17 @@ func TestHostedConfigPreservesInactiveSettings(t *testing.T) {
 	defer func() { elevenLabsAdminAPIBaseURL = previous }()
 	store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
 	beforeKey := append([]byte(nil), store.agentCfg.ElevenLabsAPIKeyCiphertext...)
-	response := hostedAPIRequest(router, cookie, http.MethodPut, "/api/v1/admin/agent-config", `{"mode":"elevenlabs_agent","elevenLabsAgentId":"agent_fixture","systemInstructions":"Answer with the synchronized application policy."}`)
+	store.agentCfg.EmbeddingBaseURL = "https://old-embed.example/v1"
+	store.agentCfg.EmbeddingModel = "old-embedding-model"
+	response := hostedAPIRequest(router, cookie, http.MethodPut, "/api/v1/admin/agent-config", `{"mode":"elevenlabs_agent","elevenLabsAgentId":"agent_fixture","systemInstructions":"Answer with the synchronized application policy.","embeddingBaseUrl":"https://ollama.example/v1","embeddingModel":"nomic-embed-text"}`)
 	if response.Code != http.StatusOK {
 		t.Fatalf("activation failed: %d %s", response.Code, response.Body.String())
 	}
 	if store.agentCfg.Mode != "elevenlabs_agent" || store.agentCfg.LLMBaseURL != "https://llm.example/v1" || store.agentCfg.LLMModel != "retained-model" || !bytes.Equal(beforeKey, store.agentCfg.ElevenLabsAPIKeyCiphertext) {
 		t.Fatal("hosted activation lost inactive configuration")
+	}
+	if store.agentCfg.EmbeddingBaseURL != "https://ollama.example/v1" || store.agentCfg.EmbeddingModel != "nomic-embed-text" {
+		t.Fatalf("hosted save did not persist submitted embedding settings: baseURL=%q model=%q", store.agentCfg.EmbeddingBaseURL, store.agentCfg.EmbeddingModel)
 	}
 	if store.agentCfg.SystemInstructions != "Answer with the synchronized application policy." {
 		t.Fatal("hosted activation did not save updated system instructions")
