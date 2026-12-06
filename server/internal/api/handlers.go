@@ -1387,8 +1387,13 @@ func (s *Server) HandleGetHostedVoiceLanguagePresets(w http.ResponseWriter, r *h
 		writeJSON(w, hostedErrorStatus(err), map[string]string{"error": err.Error()})
 		return
 	}
+	defaultLanguage := ""
+	if hosted.Conversation != nil && hosted.Conversation.Agent != nil {
+		defaultLanguage = strings.TrimSpace(hosted.Conversation.Agent.Language)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"languagePresets": hostedLanguagePresetInfos(hosted),
+		"defaultLanguage": defaultLanguage,
 	})
 }
 

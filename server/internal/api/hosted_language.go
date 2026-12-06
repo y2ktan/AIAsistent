@@ -151,6 +151,22 @@ func compileHostedLanguagePatch(
 				patch["tts"] = map[string]string{"voice_id": voiceID}
 				expectation.PrimaryVoiceID = voiceID
 			}
+			if presetCode, exists := findHostedLanguagePreset(hosted.Conversation.LanguagePresets, code); exists &&
+				(voiceID != "" || greeting != "") {
+				updated, err := mergeHostedLanguagePreset(
+					hosted.Conversation.LanguagePresets[presetCode],
+					greeting,
+					voiceID,
+				)
+				if err != nil {
+					return nil, expectation, err
+				}
+				updatedPresets[presetCode] = updated
+				presetExpectations[presetCode] = hostedLanguagePresetExpectation{
+					FirstMessage: greeting,
+					VoiceID:      voiceID,
+				}
+			}
 			continue
 		}
 		if voiceID == "" && greeting == "" {

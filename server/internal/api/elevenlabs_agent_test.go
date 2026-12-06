@@ -276,6 +276,60 @@ func TestHostedLanguagePresetPatchUsesVoiceAndGreetingFallbacks(t *testing.T) {
 	}
 }
 
+func TestHostedLanguagePatchUpdatesPrimaryLanguagePreset(t *testing.T) {
+	var hosted hostedAgent
+	if err := json.Unmarshal([]byte(hostedLanguageFixture), &hosted); err != nil {
+		t.Fatal(err)
+	}
+	hosted.Conversation.Agent.Language = "zh"
+	settings := agent.VoiceLanguageSettings{
+		DefaultCode: "en",
+		Languages: []agent.VoiceLanguage{
+			{Code: "en", Name: "English", ElevenLabsVoice: "voice-en", Greeting: "Hello"},
+			{Code: "zh", Name: "Mandarin Chinese", ElevenLabsVoice: "eric-voice", Greeting: "你好"},
+		},
+	}
+
+	patch, expected, err := compileHostedLanguagePatch(&hosted, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := patch["tts"].(map[string]string)["voice_id"]; got != "eric-voice" {
+		t.Fatalf("primary voice was not updated: %q", got)
+	}
+	presets := patch["language_presets"].(map[string]json.RawMessage)
+	var preset struct {
+		Overrides struct {
+			TTS struct {
+				VoiceID string `json:"voice_id"`
+			} `json:"tts"`
+		} `json:"overrides"`
+	}
+	if err := json.Unmarshal(presets["zh"], &preset); err != nil {
+		t.Fatal(err)
+	}
+	if preset.Overrides.TTS.VoiceID != "eric-voice" {
+		t.Fatalf("primary language preset retained stale voice %q", preset.Overrides.TTS.VoiceID)
+	}
+
+	updatedFixture := mergeHostedFixturePatch(t, hostedLanguageFixture, map[string]any{
+		"conversation_config": patch,
+	})
+	var updated hostedAgent
+	if err := json.Unmarshal([]byte(updatedFixture), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyHostedLanguageSettings(&updated, expected); err != nil {
+		t.Fatalf("primary language voice did not verify: %v", err)
+	}
+	for _, info := range hostedLanguagePresetInfos(&updated) {
+		if info.Code == "zh" && info.ElevenLabsVoice == "eric-voice" {
+			return
+		}
+	}
+	t.Fatal("sync-back discovery did not return the saved primary voice")
+}
+
 func TestHostedLanguagePatchLeavesDashboardVoiceAndGreetingWhenUnconfigured(t *testing.T) {
 	var hosted hostedAgent
 	if err := json.Unmarshal([]byte(hostedLanguageFixture), &hosted); err != nil {
@@ -328,6 +382,7 @@ func TestHostedLanguagePresetDiscoveryAPI(t *testing.T) {
 			t.Fatalf("hosted language import failed: %d %s", response.Code, response.Body.String())
 		}
 		var result struct {
+			DefaultLanguage string `json:"defaultLanguage"`
 			LanguagePresets []struct {
 				Code            string `json:"code"`
 				ElevenLabsVoice string `json:"elevenLabsVoice"`
@@ -336,6 +391,9 @@ func TestHostedLanguagePresetDiscoveryAPI(t *testing.T) {
 		}
 		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 			t.Fatal(err)
+		}
+		if result.DefaultLanguage != "en" {
+			t.Fatalf("unexpected hosted default language: %q", result.DefaultLanguage)
 		}
 		codes := make([]string, len(result.LanguagePresets))
 		voices := map[string]string{}

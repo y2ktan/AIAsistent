@@ -757,6 +757,7 @@ export default function AdminPage() {
     setNotice(null);
     try {
       const response = await apiFetch<{
+        defaultLanguage?: string;
         languagePresets: { code: string; elevenLabsVoice?: string; greeting?: string }[];
       }>(
         "/api/v1/admin/voice-languages/hosted"
@@ -771,7 +772,12 @@ export default function AdminPage() {
         current.catalog,
         response.languagePresets
       );
-      setVoiceLangs({ ...current, languages: result.languages });
+      const importedDefault = response.defaultLanguage?.trim().toLowerCase();
+      const defaultLanguage =
+        result.languages.find((language) => language.code.toLowerCase() === importedDefault)?.code ??
+        current.defaultLanguage;
+      const defaultLanguageChanged = defaultLanguage !== current.defaultLanguage;
+      setVoiceLangs({ ...current, languages: result.languages, defaultLanguage });
       setSelectedAddLang((selected) => {
         const available = availableCatalogLanguages(result.languages, current.catalog);
         return available.some((language) => language.code === selected)
@@ -788,6 +794,8 @@ export default function AdminPage() {
       const updatedGreetingNames = result.updatedGreetingCodes.map(
         (code) => current.catalog.find((language) => language.code === code)?.name || code
       );
+      const defaultLanguageName =
+        current.catalog.find((language) => language.code === defaultLanguage)?.name || defaultLanguage;
       const messages = [
         addedNames.length
           ? `Added ${addedNames.join(", ")} to the editor.`
@@ -797,6 +805,9 @@ export default function AdminPage() {
           : "",
         updatedGreetingNames.length
           ? `Updated opening greetings for ${updatedGreetingNames.join(", ")}.`
+          : "",
+        defaultLanguageChanged
+          ? `Default language set to ${defaultLanguageName}.`
           : "",
       ].filter(Boolean);
       if (messages.length === 0) {

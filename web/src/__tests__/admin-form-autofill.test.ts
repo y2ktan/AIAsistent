@@ -26,6 +26,7 @@ const mcpMocks = vi.hoisted(() => ({
   connectionError: "",
   saveConfigError: "",
   voiceLanguageSaveError: "",
+  hostedDefaultLanguage: "",
   hostedLanguagePresets: [] as { code: string; elevenLabsVoice?: string; greeting?: string }[],
   hostedLanguageError: "",
   documents: [] as Record<string, unknown>[],
@@ -73,7 +74,10 @@ vi.mock("@/lib/api-client", () => ({
     }
     if (path.endsWith("/voice-languages/hosted")) {
       if (mcpMocks.hostedLanguageError) throw new Error(mcpMocks.hostedLanguageError);
-      return { languagePresets: mcpMocks.hostedLanguagePresets };
+      return {
+        defaultLanguage: mcpMocks.hostedDefaultLanguage,
+        languagePresets: mcpMocks.hostedLanguagePresets,
+      };
     }
     if (path.endsWith("/voice-languages")) {
       if (options?.method === "PUT") {
@@ -167,6 +171,7 @@ describe("admin form autofill settings", () => {
     mcpMocks.connectionError = "";
     mcpMocks.saveConfigError = "";
     mcpMocks.voiceLanguageSaveError = "";
+    mcpMocks.hostedDefaultLanguage = "";
     mcpMocks.hostedLanguagePresets = [
       { code: "ms", elevenLabsVoice: "ashraf-voice", greeting: "Hai dari hosted" },
       { code: "unknown" },
@@ -622,6 +627,7 @@ describe("admin form autofill settings", () => {
       { code: "en", elevenLabsVoice: "english-hosted-voice", greeting: "Hello from hosted" },
       { code: "ms", elevenLabsVoice: "duplicate-ms" },
     ];
+    mcpMocks.hostedDefaultLanguage = "zh";
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -679,13 +685,16 @@ describe("admin form autofill settings", () => {
     expect(container.querySelector<HTMLTextAreaElement>(
       '[aria-label="Opening greeting for Mandarin Chinese"]'
     )?.value).toBe("你好，Hosted");
-    expect(container.querySelector<HTMLInputElement>(
-      'input[name="defaultVoiceLanguage"]:checked'
-    )).not.toBeNull();
+    const defaultLanguageRadios = container.querySelectorAll<HTMLInputElement>(
+      'input[name="defaultVoiceLanguage"]'
+    );
+    expect(defaultLanguageRadios[0].checked).toBe(false);
+    expect(defaultLanguageRadios[1].checked).toBe(true);
     expect(mcpMocks.voiceLanguageSaves).toHaveLength(0);
     expect(container.textContent).toContain("Added Malay");
     expect(container.textContent).toContain("Updated ElevenLabs voices for Mandarin Chinese, English.");
     expect(container.textContent).toContain("Updated opening greetings for Mandarin Chinese, English.");
+    expect(container.textContent).toContain("Default language set to Mandarin Chinese.");
     expect(container.textContent).toContain("Unsupported hosted preset codes skipped: unknown");
 
     const saveButton = Array.from(container.querySelectorAll("button")).find((button) =>
@@ -694,7 +703,7 @@ describe("admin form autofill settings", () => {
     await act(async () => saveButton?.click());
     expect(mcpMocks.voiceLanguageSaves).toHaveLength(1);
     expect(mcpMocks.voiceLanguageSaves[0]).toMatchObject({
-      defaultLanguage: "en",
+      defaultLanguage: "zh",
       languages: [
         {
           code: "en",
