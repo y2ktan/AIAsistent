@@ -179,6 +179,33 @@ func TestHostedSyncOptionsDefaultEnabled(t *testing.T) {
 	}
 }
 
+func TestHostedVoiceLanguageSaveDoesNotRequireLocalVoice(t *testing.T) {
+	store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+	store.agentCfg.Mode = "elevenlabs_agent"
+	store.agentCfg.SpeechProvider = "local"
+	store.agentCfg.ElevenLabsAPIKeyCiphertext = nil
+
+	response := hostedAPIRequest(
+		router,
+		cookie,
+		http.MethodPut,
+		"/api/v1/admin/voice-languages",
+		`{"defaultLanguage":"en","languages":[{"code":"en","name":"English","voice":"","elevenLabsVoice":"hosted-en"}]}`,
+	)
+	if response.Code != http.StatusBadGateway ||
+		!strings.Contains(response.Body.String(), "Voice languages were saved locally, but hosted language synchronization failed") {
+		t.Fatalf("hosted language save should pass validation before reporting hosted sync failure, got %d %s", response.Code, response.Body.String())
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.voiceLangs == nil || len(store.voiceLangs.Languages) != 1 ||
+		store.voiceLangs.Languages[0].Voice != "" ||
+		store.voiceLangs.Languages[0].ElevenLabsVoice != "hosted-en" {
+		t.Fatalf("hosted voice language was not saved without a local voice: %+v", store.voiceLangs)
+	}
+}
+
 func TestHostedLanguagePresetPatchUsesVoiceAndGreetingFallbacks(t *testing.T) {
 	var hosted hostedAgent
 	if err := json.Unmarshal([]byte(hostedLanguageFixture), &hosted); err != nil {

@@ -296,6 +296,13 @@ func normalizeSpeechProvider(provider string) string {
 	return "local"
 }
 
+func voiceLanguageProviderForMode(mode, provider string) string {
+	if mode == "elevenlabs_agent" {
+		return "elevenlabs"
+	}
+	return normalizeSpeechProvider(provider)
+}
+
 func normalizeElevenLabsSTTModel(model string) string {
 	if strings.TrimSpace(model) == "" {
 		return "scribe_v3"
@@ -625,11 +632,11 @@ func (s *PGAdminStore) ReplaceVoiceLanguages(ctx context.Context, cfg agent.Voic
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(734215)`); err != nil {
 		return err
 	}
-	var provider string
-	if err := tx.QueryRow(ctx, `SELECT speech_provider FROM agent_configs WHERE name = 'default'`).Scan(&provider); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	var mode, provider string
+	if err := tx.QueryRow(ctx, `SELECT mode, speech_provider FROM agent_configs WHERE name = 'default'`).Scan(&mode, &provider); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if err := agent.ValidateVoiceLanguageSettingsForProvider(cfg, normalizeSpeechProvider(provider)); err != nil {
+	if err := agent.ValidateVoiceLanguageSettingsForProvider(cfg, voiceLanguageProviderForMode(mode, provider)); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM voice_languages`); err != nil {

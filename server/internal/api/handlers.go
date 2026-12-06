@@ -1432,7 +1432,10 @@ func (s *Server) updateVoiceLanguages(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load agent config"})
 		return
 	}
-	if err := agent.ValidateVoiceLanguageSettingsForProvider(next, normalizeSpeechProvider(cfg.SpeechProvider)); err != nil {
+	if err := agent.ValidateVoiceLanguageSettingsForProvider(
+		next,
+		voiceLanguageProviderForMode(cfg.Mode, cfg.SpeechProvider),
+	); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
