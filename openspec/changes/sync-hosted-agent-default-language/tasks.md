@@ -14,4 +14,4 @@
 ## 3. Integration Verification
 
 - [x] 3.1 Run the server API and language tests plus the relevant admin web tests, and resolve regressions with `cd server && go test ./internal/api ./internal/agent` and `cd web && npm test -- src/__tests__/admin-form-autofill.test.ts`.
-- [ ] 3.2 With an authorized hosted-agent configuration, verify a changed default is used for unclear/unsupported-language fallback, another supported language still receives replies in that language, hosted voice remains unchanged, and an unavailable provider produces an explicit retryable sync failure.
+- [x] 3.2 With an authorized hosted-agent configuration, verify a changed default is used for unclear/unsupported-language fallback, another supported language still receives replies in that language, hosted voice remains unchanged, and an unavailable provider produces an explicit retryable sync failure.

@@ -191,24 +191,26 @@ Set `WEB_ORIGIN` and (if used) `HOSTED_MCP_PROXY_BASE_URL` to `https://voice.exa
 
 ### 5. Pull and start the private images
 
+For an existing VPS, first make sure you have a current PostgreSQL backup. After the `Publish container images` workflow succeeds for the release tag, edit `~/aegis-deploy/.env` and change only `IMAGE_TAG` to that exact tag. Do not proceed with the update unless both server and web images were published successfully.
+
 Create a GitHub **personal access token (classic)** for the deployment account with only **`read:packages` access** and ensure that account has read access to both private packages. Authenticate on the VPS without putting the token in shell history:
 
 ```bash
+cd ~/aegis-deploy
+nano .env
 read -rsp "GitHub token: " GHCR_TOKEN
 printf '\n'
 printf '%s' "$GHCR_TOKEN" \
   | sudo docker login ghcr.io --username YOUR_GITHUB_USERNAME --password-stdin
 unset GHCR_TOKEN
-cd ~/aegis-deploy
 sudo docker compose config --images
-sudo docker compose pull
-sudo docker logout ghcr.io
-sudo docker compose up -d --remove-orphans
-sudo docker compose ps
-sudo docker compose logs --tail=100 server web
+sudo docker compose pull &&
+  sudo docker compose up -d --remove-orphans &&
+  sudo docker compose ps &&
+  sudo docker compose logs --tail=100 server web
 ```
 
-Run the Compose commands from `~/aegis-deploy`, where both `docker-compose.yml` and `.env` are located. If Compose reports `no configuration file provided`, change to that directory or pass `-f /path/to/docker-compose.yml`. `docker compose config --images` should show the server and web images with the selected published tag, not `:local`. `docker logout` removes the saved registry login; repeat the read-only login before pulling future private versions. Confirm `server` and `web` are healthy, the initial server startup applied its bundled database migrations, the site loads over HTTPS, and the admin bootstrap completes. The app containers continue to run as their Dockerfile-defined non-root users.
+Run the Compose commands from `~/aegis-deploy`, where both `docker-compose.yml` and `.env` are located. If Compose reports `no configuration file provided`, change to that directory or pass `-f /path/to/docker-compose.yml`. `docker compose config --images` should show the server and web images with the selected published tag, not `:local`. The `&&` chain stops the rollout if pulling fails; keep the existing containers running, check the tag and Actions publish workflow, and retry only after both images are available. Confirm `server` and `web` are healthy and the site loads over HTTPS. After a successful update, `sudo docker logout ghcr.io` is optional; log in again before the next private image pull. The app containers continue to run as their Dockerfile-defined non-root users.
 
 ### 6. Stage and verify a canary upgrade
 

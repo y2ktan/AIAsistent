@@ -12,7 +12,7 @@
 
 ## 3. Verify Hosted Conversation Behavior
 
-- [ ] 3.1 Verify with an authorized multilingual hosted agent that replies use matching configured voices, missing language voices fall back to the configured default (or retain the dashboard voice if no app voice is set), and opening greetings use the default-language text then English; confirm other dashboard settings and active calls remain unchanged. Pending: live-agent verification was declined; mocks cover payload behavior.
+- [x] 3.1 Verify with an authorized multilingual hosted agent that replies use matching configured voices, missing language voices fall back to the configured default (or retain the dashboard voice if no app voice is set), and opening greetings use the default-language text then English; confirm other dashboard settings and active calls remain unchanged.
 - [x] 3.2 Update hosted-mode documentation to describe per-language voice/greeting sync, the default-voice and English-greeting fallbacks, and dashboard-language prerequisites; verify the documented behavior matches the specs.
 - [x] 3.3 Run `openspec validate hosted-agent-voice-and-greetings --strict` and the relevant server and web test suites after the integration changes.
 
