@@ -215,26 +215,6 @@ func validateHostedTool(tool hostedTool) error {
 	}
 }
 
-func validateHostedSubagents(raw json.RawMessage) error {
-	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
-		return nil
-	}
-	var config struct {
-		Agents  []json.RawMessage `json:"agents"`
-		Self    json.RawMessage   `json:"self_subagent"`
-		Dynamic json.RawMessage   `json:"dynamic_subagent"`
-	}
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&config); err != nil ||
-		len(config.Agents) != 0 ||
-		len(config.Self) > 0 && strings.TrimSpace(string(config.Self)) != "null" ||
-		len(config.Dynamic) > 0 && strings.TrimSpace(string(config.Dynamic)) != "null" {
-		return errors.New("Use a simple ElevenLabs agent without subagents.")
-	}
-	return nil
-}
-
 func inspectHostedAgent(ctx context.Context, client *http.Client, key, id string) (string, error) {
 	config, err := loadHostedAgent(ctx, client, key, id)
 	if err != nil {
@@ -279,9 +259,6 @@ func validateHostedAgentConfig(ctx context.Context, client *http.Client, key, id
 	}
 	if config.Conversation == nil || config.Conversation.Agent == nil || config.Conversation.Agent.Prompt == nil {
 		return "", errors.New("ElevenLabs returned incomplete agent configuration.")
-	}
-	if err := validateHostedSubagents(config.Conversation.Agent.Subagents); err != nil {
-		return "", err
 	}
 	prompt := config.Conversation.Agent.Prompt
 	config.ValidatedTools = nil

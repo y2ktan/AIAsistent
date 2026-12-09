@@ -24,31 +24,6 @@ const hostedFixture = `{"agent_id":"agent_fixture","version_id":"version_fixture
 const hostedLanguageFixture = `{"agent_id":"agent_fixture","version_id":"version_fixture","platform_settings":{"auth":{"enable_auth":true}},"conversation_config":{"agent":{"language":"en","first_message":"Dashboard greeting","prompt":{"tool_ids":[],"tools":[],"mcp_server_ids":[],"native_mcp_server_ids":[],"built_in_tools":{"end_call":null}}},"tts":{"voice_id":"dashboard-en","model_id":"eleven_flash_v2_5","stability":0.4},"language_presets":{"en":{"overrides":{"agent":{"first_message":"Preset English greeting"}}},"zh":{"overrides":{"agent":{"first_message":"Dashboard Mandarin","language":"zh"},"tts":{"voice_id":"dashboard-zh","stability":0.6}},"dashboard_setting":"keep"},"ms":{"overrides":{"agent":{"first_message":"Dashboard Malay"},"tts":{"voice_id":"dashboard-ms"}}},"fr":{"overrides":{"agent":{"first_message":"Bonjour"},"tts":{"voice_id":"dashboard-fr"}}}}}}`
 const hostedFixtureKey = "fixture-elevenlabs-secret"
 
-func TestValidateHostedSubagents(t *testing.T) {
-	tests := []struct {
-		name string
-		raw  string
-		ok   bool
-	}{
-		{name: "missing", ok: true},
-		{name: "null", raw: `null`, ok: true},
-		{name: "empty config", raw: `{}`, ok: true},
-		{name: "empty subagents", raw: `{"agents":[],"self_subagent":null,"dynamic_subagent":null}`, ok: true},
-		{name: "configured agents", raw: `{"agents":[{}]}`},
-		{name: "self subagent", raw: `{"self_subagent":{}}`},
-		{name: "dynamic subagent", raw: `{"dynamic_subagent":{}}`},
-		{name: "unknown field", raw: `{"other":null}`},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			err := validateHostedSubagents(json.RawMessage(test.raw))
-			if (err == nil) != test.ok {
-				t.Fatalf("err=%v; expected success=%v", err, test.ok)
-			}
-		})
-	}
-}
-
 func mergeHostedFixturePatch(t *testing.T, fixture string, patch any) string {
 	t.Helper()
 	var current, update map[string]any
@@ -106,7 +81,7 @@ func TestInspectHostedAgent(t *testing.T) {
 		{name: "reference mismatch", response: strings.Replace(hostedFixture, `"tool_ids":[]`, `"tool_ids":["tool_fixture"]`, 1), tool: `{"id":"another","tool_config":{"type":"system","params":{"system_tool_type":"skip_turn"}}}`},
 		{name: "workflow", response: strings.TrimSuffix(hostedFixture, "}") + `,"workflow":{"nodes":{"start":{}},"edges":{}}}`},
 		{name: "unknown workflow", response: strings.TrimSuffix(hostedFixture, "}") + `,"workflow":{"future_nodes":[]}}`},
-		{name: "subagents", response: strings.Replace(hostedFixture, `"agent":{"prompt"`, `"agent":{"subagent_config":{"agents":[{}]},"prompt"`, 1)},
+		{name: "configured subagents accepted", response: strings.Replace(hostedFixture, `"agent":{"prompt"`, `"agent":{"subagent_config":{"agents":[{}]},"prompt"`, 1), ok: true},
 		{name: "tool overrides", response: strings.Replace(hostedFixture, `"enable_auth":true}}`, `"enable_auth":true},"overrides":{"conversation_config_override":{"agent":{"prompt":{"tool_ids":true}}}}}`, 1)},
 		{name: "strict tool overrides", response: strings.Replace(hostedFixture, `"enable_auth":true}}`, `"enable_auth":true},"overrides":{"conversation_config_override":{"agent":{"prompt":{"tool_ids_strict":true}}}}}`, 1)},
 		{name: "dynamic webhook", response: strings.Replace(hostedFixture, `"enable_auth":true}}`, `"enable_auth":true},"overrides":{"enable_conversation_initiation_client_data_from_webhook":true}}`, 1)},
