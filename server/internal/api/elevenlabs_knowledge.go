@@ -23,6 +23,7 @@ const (
 	hostedRAGMinimumBytes         = 500
 	hostedRAGModel                = "e5_mistral_7b_instruct"
 	hostedDocumentSyncTimeout     = 60 * time.Second
+	hostedDocumentImportTimeout   = 10 * time.Minute
 	hostedSyncStateSaveTimeout    = 5 * time.Second
 	hostedKnowledgeBasePageSize   = 100
 	hostedKnowledgeBaseMaxPages   = 100
@@ -164,7 +165,7 @@ func (s *Server) HandleImportHostedKnowledgeBaseDocument(w http.ResponseWriter, 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid hosted document ID"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), hostedDocumentSyncTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), hostedDocumentImportTimeout)
 	defer cancel()
 	agent, key, client, err := s.hostedKnowledgeBaseAgent(ctx, config)
 	if err != nil {

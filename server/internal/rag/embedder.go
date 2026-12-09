@@ -14,6 +14,11 @@ import (
 	"aegis-voice/server/internal/security"
 )
 
+const (
+	embeddingRequestTimeout = 2 * time.Minute
+	embeddingBatchSize      = 4
+)
+
 type Embedder interface {
 	Embed(ctx context.Context, texts []string) ([][]float32, error)
 }
@@ -37,7 +42,7 @@ func NewOpenAIEmbedder(baseURL, apiKey, model string, allowPrivate bool) (*OpenA
 		BaseURL:    strings.TrimRight(baseURL, "/"),
 		APIKey:     apiKey,
 		Model:      model,
-		HTTPClient: security.NewSafeHTTPClient(allowPrivate, 30*time.Second),
+		HTTPClient: security.NewSafeHTTPClient(allowPrivate, embeddingRequestTimeout),
 	}, nil
 }
 
@@ -45,6 +50,19 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 	if len(texts) == 0 {
 		return nil, nil
 	}
+	out := make([][]float32, len(texts))
+	for start := 0; start < len(texts); start += embeddingBatchSize {
+		end := min(start+embeddingBatchSize, len(texts))
+		vectors, err := e.embedBatch(ctx, texts[start:end])
+		if err != nil {
+			return nil, err
+		}
+		copy(out[start:end], vectors)
+	}
+	return out, nil
+}
+
+func (e *OpenAIEmbedder) embedBatch(ctx context.Context, texts []string) ([][]float32, error) {
 	payload := map[string]any{
 		"model": e.Model,
 		"input": texts,
