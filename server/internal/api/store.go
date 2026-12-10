@@ -75,6 +75,21 @@ type MCPServerRecord struct {
 	UpdatedAt               time.Time     `json:"updatedAt"`
 }
 
+type HostedDocumentUploadRecord struct {
+	ID                 string    `json:"id"`
+	AgentID            string    `json:"-"`
+	ProviderDocumentID string    `json:"providerDocumentId,omitempty"`
+	Name               string    `json:"name"`
+	Filename           string    `json:"filename"`
+	MimeType           string    `json:"mimeType"`
+	SizeBytes          int64     `json:"sizeBytes"`
+	SHA256Hash         string    `json:"-"`
+	Status             string    `json:"status"`
+	ErrorMessage       string    `json:"errorMessage,omitempty"`
+	CreatedAt          time.Time `json:"createdAt"`
+	UpdatedAt          time.Time `json:"updatedAt"`
+}
+
 type AuditLogRecord struct {
 	ID         int64          `json:"id"`
 	ActorID    *string        `json:"actorId,omitempty"`
@@ -101,6 +116,10 @@ type AdminStore interface {
 	UpsertMCPServer(ctx context.Context, rec *MCPServerRecord) (*MCPServerRecord, error)
 	DeleteMCPServer(ctx context.Context, id string) error
 	WithHostedMCPLock(ctx context.Context, fn func(AdminStore) error) error
+	CreateHostedDocumentUploadIntent(ctx context.Context, rec *HostedDocumentUploadRecord) error
+	GetHostedDocumentUpload(ctx context.Context, id string) (*HostedDocumentUploadRecord, error)
+	ListHostedDocumentUploads(ctx context.Context, agentID string) ([]HostedDocumentUploadRecord, error)
+	UpdateHostedDocumentUpload(ctx context.Context, rec *HostedDocumentUploadRecord) error
 	ListAgentSkills(ctx context.Context) ([]skills.Skill, error)
 	GetAgentSkill(ctx context.Context, id string) (*skills.Skill, error)
 	UpsertAgentSkillByName(ctx context.Context, skill *skills.Skill) (*skills.Skill, error)

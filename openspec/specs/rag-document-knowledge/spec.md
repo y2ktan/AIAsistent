@@ -52,11 +52,14 @@ The system SHALL retrieve the highest-relevance indexed document chunks exceedin
 - **THEN** the system returns an empty retrieval set so the assistant does not fabricate document citations
 
 ### Requirement: Atomic document deletion and reindexing
-The system SHALL allow administrators to delete or reindex any ingested document and SHALL immediately remove deleted chunks from future retrieval results. When text extraction succeeds but embedding generation fails, the system SHALL retain extracted text and provide a retry action that can re-embed it after the provider is configured, without requiring the original upload.
+The system SHALL allow administrators to delete or reindex any ingested document and SHALL immediately remove deleted chunks from future retrieval results.
 
 #### Scenario: Administrator deletes an indexed document
 - **WHEN** an administrator deletes a previously ingested document
 - **THEN** the system removes the document record and all associated vector chunks so subsequent queries never retrieve its content
+
+### Requirement: Embedding failures can be retried
+When text extraction succeeds but embedding generation fails, the system SHALL retain extracted text and provide a retry action that can re-embed it after the provider is configured, without requiring the original upload.
 
 #### Scenario: Embedding failure marks document status safely
 - **WHEN** embedding generation fails during ingestion due to an upstream provider error
@@ -67,7 +70,7 @@ The system SHALL allow administrators to delete or reindex any ingested document
 - **THEN** the document remains `failed` with its extracted text retained and an actionable configuration error, and the administrator can configure embeddings and retry indexing without uploading the file again
 
 ### Requirement: Additive ElevenLabs Knowledge Base synchronization
-When `elevenlabs_agent` mode is active, activated, or manually synchronized and application RAG synchronization is enabled, the server SHALL upload only application-originated `ready` local documents to the ElevenLabs Knowledge Base from extracted or chunk text, trigger RAG indexing for documents of at least 500 bytes, enable hosted RAG, and attach them with `usage_mode: "auto"` while preserving unmanaged dashboard documents. Imported dashboard documents SHALL NOT be re-uploaded as application-managed entries. Disabling application RAG synchronization SHALL detach and remove only application-managed hosted entries after preserving the local pgvector documents and dashboard-owned entries; local document deletion SHALL remove its tracked ElevenLabs entry when credentials and ownership evidence exist.
+When `elevenlabs_agent` mode is active, activated, or manually synchronized and application RAG synchronization is enabled, the server SHALL upload only application-originated `ready` local documents to ElevenLabs from extracted or chunk text, trigger RAG indexing for documents of at least 500 bytes, enable hosted RAG, and attach them with `usage_mode: "auto"` while preserving unmanaged dashboard documents. Imported dashboard documents SHALL NOT be re-uploaded as application-managed entries.
 
 #### Scenario: Ready local documents sync and preserve manual dashboard entries
 - **WHEN** an administrator activates `elevenlabs_agent` or uploads/reindexes an application-originated local document while `elevenlabs_agent` is active, application RAG synchronization is enabled, and the hosted agent also has an unmanaged dashboard document
@@ -84,6 +87,9 @@ When `elevenlabs_agent` mode is active, activated, or manually synchronized and 
 #### Scenario: Upstream ElevenLabs sync failure preserves local pgvector readiness
 - **WHEN** local text extraction and pgvector indexing succeed during application-originated document upload, but enabled ElevenLabs Knowledge Base upload or indexing fails
 - **THEN** the local document remains `ready` for backend modes while its hosted sync state is recorded as `failed` with a sanitized error and retry capability
+
+### Requirement: Application-managed hosted entries can be cleaned up
+Disabling application RAG synchronization SHALL detach and remove only application-managed hosted entries after preserving local pgvector documents and dashboard-owned entries. Local document deletion SHALL remove its tracked ElevenLabs entry when credentials and ownership evidence exist.
 
 #### Scenario: Application RAG synchronization is disabled
 - **WHEN** application RAG synchronization is disabled and an administrator uploads, reindexes, or manually synchronizes application-originated local documents
@@ -137,6 +143,43 @@ The system SHALL record hosted-document provenance separately from application-o
 #### Scenario: Administrator imports an already imported hosted document again
 - **WHEN** an administrator explicitly imports a hosted document whose source ID is already recorded locally
 - **THEN** the system refreshes that local imported copy without creating a duplicate or modifying the hosted source
+
+### Requirement: Download original files from the hosted Knowledge Base
+The system SHALL let an administrator download the original source file of a file-type document attached to the configured ElevenLabs agent, without exposing provider credentials. Hosted text and URL documents without an original file SHALL report that no source file is available.
+
+#### Scenario: Administrator downloads an attached hosted file
+- **WHEN** an administrator requests the original file for a file-type Knowledge Base document attached to the configured agent
+- **THEN** the system verifies the attachment and returns the original file for download using its provider-reported filename
+
+#### Scenario: Administrator requests a non-file hosted document
+- **WHEN** an administrator requests an original-file download for a text or URL Knowledge Base document
+- **THEN** the system reports that no original source file is available and does not create a substitute file
+
+#### Scenario: Document is not attached to the configured agent
+- **WHEN** an administrator requests a source file for a document not attached to the configured agent
+- **THEN** the system denies the request without retrieving or returning the source file
+
+### Requirement: Upload files directly to hosted Knowledge Base
+The system SHALL let an administrator upload a supported file directly to the configured ElevenLabs agent for provider-side Knowledge Base storage and RAG indexing, without creating a local RAG document or generating local chunks or embeddings.
+
+#### Scenario: Administrator uploads a supported file
+- **WHEN** an administrator uploads a supported file while the configured conversation mode is `elevenlabs_agent`
+- **THEN** the system creates the file in the ElevenLabs Knowledge Base, attaches it to the configured agent for hosted RAG use, and reports the hosted upload result without creating a locally indexed document
+
+#### Scenario: Direct upload while application RAG sync is disabled
+- **WHEN** an administrator directly uploads a supported file while application RAG synchronization is disabled
+- **THEN** the system still performs the explicit hosted upload and attachment without enabling local RAG synchronization
+
+#### Scenario: Direct upload or hosted attachment fails
+- **WHEN** the provider rejects the file or the system cannot verify its attachment to the configured agent
+- **THEN** the interface reports an actionable failure and does not report the upload as ready for hosted use
+
+### Requirement: Direct hosted uploads persist independently of local RAG sync
+The system SHALL keep files uploaded directly to ElevenLabs independent of local-document synchronization state and SHALL NOT remove or detach them when application RAG synchronization is disabled.
+
+#### Scenario: Administrator disables application RAG synchronization
+- **WHEN** application RAG synchronization is disabled after a direct hosted upload
+- **THEN** the system preserves the directly uploaded Knowledge Base document and its agent attachment
 
 ### Requirement: Document ingestion progress reporting
 The system SHALL show administrators per-document upload progress and backend-reported processing progress for RAG document ingestion and failed-PDF replacement.

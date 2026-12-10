@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,12 @@ import (
 	"aegis-voice/server/internal/auth"
 	"aegis-voice/server/internal/rag"
 )
+
+type hostedRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f hostedRoundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
 
 func TestListAttachedHostedKnowledgeBaseDocumentsPaginatesAndMarksImports(t *testing.T) {
 	agentResponse := hostedAgentWithKnowledgeBase(
@@ -187,6 +195,122 @@ func TestHostedKnowledgeBaseContentRequiresAttachmentAndEnforcesSizeLimit(t *tes
 	)
 	if err == nil || !strings.Contains(err.Error(), "size limit") {
 		t.Fatalf("oversized hosted content was accepted: %v", err)
+	}
+}
+
+func TestDownloadHostedSourceFileUsesBoundedCredentialFreeRequest(t *testing.T) {
+	client := &http.Client{Transport: hostedRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.Method != http.MethodGet || request.Header.Get("Accept-Encoding") != "identity" ||
+			request.Header.Get("xi-api-key") != "" {
+			t.Errorf("unexpected source-file request: method=%s headers=%v", request.Method, request.Header)
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        make(http.Header),
+			Body:          io.NopCloser(strings.NewReader("original file bytes")),
+			ContentLength: int64(len("original file bytes")),
+		}, nil
+	})}
+	data, err := downloadHostedSourceFile(
+		context.Background(), client, "https://8.8.8.8/source?token=short-lived", false,
+	)
+	if err != nil || string(data) != "original file bytes" {
+		t.Fatalf("source file download failed: data=%q err=%v", data, err)
+	}
+}
+
+func TestDownloadHostedSourceFileRejectsUnsafeURLsAndOversizedContent(t *testing.T) {
+	requests := 0
+	client := &http.Client{Transport: hostedRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        make(http.Header),
+			Body:          io.NopCloser(strings.NewReader("unused")),
+			ContentLength: int64(maxHostedSourceFileBytes + 1),
+		}, nil
+	})}
+	for _, rawURL := range []string{
+		"http://8.8.8.8/source",
+		"https://user:secret@8.8.8.8/source",
+		"https://127.0.0.1/source",
+	} {
+		if _, err := downloadHostedSourceFile(context.Background(), client, rawURL, false); err == nil {
+			t.Errorf("unsafe source file URL was accepted: %q", rawURL)
+		}
+	}
+	if _, err := downloadHostedSourceFile(
+		context.Background(), client, "https://8.8.8.8/source", false,
+	); !errors.Is(err, errHostedSourceFileTooLarge) {
+		t.Errorf("oversized source file did not fail safely: %v", err)
+	}
+	if requests != 1 {
+		t.Fatalf("unsafe URLs reached the source server: requests=%d", requests)
+	}
+}
+
+func TestDownloadHostedKnowledgeBaseDocumentRequiresAttachedFile(t *testing.T) {
+	agentResponse := hostedAgentWithKnowledgeBase(
+		`{"id":"file_fixture","name":"File","type":"file"},` +
+			`{"id":"text_fixture","name":"Text","type":"text"}`,
+	)
+	var sourceURLRequests int
+	failSourceURL := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/convai/agents/agent_fixture":
+			_, _ = w.Write([]byte(agentResponse))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/convai/knowledge-base/file_fixture":
+			_, _ = w.Write([]byte(`{"id":"file_fixture","name":"Policy","type":"file","filename":"policy.pdf"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/convai/knowledge-base/text_fixture":
+			_, _ = w.Write([]byte(`{"id":"text_fixture","name":"Text","type":"text"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/convai/knowledge-base/file_fixture/source-file-url":
+			sourceURLRequests++
+			if failSourceURL {
+				http.Error(w, "provider secret should not escape", http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(`{"signed_url":"http://127.0.0.1/source"}`))
+		default:
+			t.Errorf("unexpected provider request: %s %s", r.Method, r.URL.String())
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	previous := elevenLabsAdminAPIBaseURL
+	elevenLabsAdminAPIBaseURL = upstream.URL
+	defer func() { elevenLabsAdminAPIBaseURL = previous }()
+
+	store, router, cookie := newHostedAPITest(t, auth.RoleAdmin)
+	store.agentCfg.Mode = "elevenlabs_agent"
+
+	response := hostedAPIRequest(
+		router, cookie, http.MethodGet, "/api/v1/admin/hosted-documents/not_attached/download", "",
+	)
+	if response.Code != http.StatusNotFound || sourceURLRequests != 0 {
+		t.Fatalf("unattached file was retrieved: status=%d source URL requests=%d", response.Code, sourceURLRequests)
+	}
+
+	response = hostedAPIRequest(
+		router, cookie, http.MethodGet, "/api/v1/admin/hosted-documents/text_fixture/download", "",
+	)
+	if response.Code != http.StatusConflict || sourceURLRequests != 0 {
+		t.Fatalf("non-file document was offered as a source download: status=%d requests=%d", response.Code, sourceURLRequests)
+	}
+
+	response = hostedAPIRequest(
+		router, cookie, http.MethodGet, "/api/v1/admin/hosted-documents/file_fixture/download", "",
+	)
+	if response.Code != http.StatusBadGateway || strings.Contains(response.Body.String(), "127.0.0.1") {
+		t.Fatalf("unsafe source URL was not rejected safely: status=%d body=%s", response.Code, response.Body.String())
+	}
+
+	failSourceURL = true
+	response = hostedAPIRequest(
+		router, cookie, http.MethodGet, "/api/v1/admin/hosted-documents/file_fixture/download", "",
+	)
+	if response.Code != http.StatusBadGateway || strings.Contains(response.Body.String(), "provider secret") {
+		t.Fatalf("provider error was not sanitized: status=%d body=%s", response.Code, response.Body.String())
 	}
 }
 

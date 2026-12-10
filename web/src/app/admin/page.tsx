@@ -71,6 +71,31 @@ interface HostedKnowledgeBaseDocument {
   localHasExtractedText: boolean;
 }
 
+interface HostedDocumentUpload {
+  id: string;
+  providerDocumentId?: string;
+  name: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  status: string;
+  errorMessage?: string;
+}
+
+function downloadFilename(contentDisposition: string | null, fallback: string) {
+  const encoded = contentDisposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded).replace(/[\\/]/g, "_") || fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  const quoted = contentDisposition?.match(/filename="([^"]+)"/i)?.[1];
+  const plain = contentDisposition?.match(/filename=([^;]+)/i)?.[1]?.trim();
+  return (quoted || plain || fallback).replace(/[\\/]/g, "_") || fallback;
+}
+
 interface AgentConfig {
   mode: "cascaded" | "realtime" | "elevenlabs_agent";
   elevenLabsAgentId: string;
@@ -219,11 +244,21 @@ export default function AdminPage() {
   const [syncingHosted, setSyncingHosted] = useState(false);
   const [savedHostedPolicy, setSavedHostedPolicy] = useState({ rag: true, skills: true });
   const [hostedKnowledgeBaseDocs, setHostedKnowledgeBaseDocs] = useState<HostedKnowledgeBaseDocument[]>([]);
+  const [hostedDocumentUploads, setHostedDocumentUploads] = useState<HostedDocumentUpload[]>([]);
   const [selectedHostedDocumentIDs, setSelectedHostedDocumentIDs] = useState<string[]>([]);
   const [loadingHostedKnowledgeBase, setLoadingHostedKnowledgeBase] = useState(false);
   const [hostedKnowledgeBaseError, setHostedKnowledgeBaseError] = useState("");
+  const [hostedUploadFile, setHostedUploadFile] = useState<File | null>(null);
+  const [uploadingHostedFile, setUploadingHostedFile] = useState(false);
+  const [retryingHostedUploadID, setRetryingHostedUploadID] = useState<string | null>(null);
+  const [hostedUploadError, setHostedUploadError] = useState("");
+  const [hostedUploadNotice, setHostedUploadNotice] = useState("");
+  const [hostedUploadErrors, setHostedUploadErrors] = useState<Record<string, string>>({});
+  const hostedUploadInputRef = useRef<HTMLInputElement>(null);
   const [hostedImportErrors, setHostedImportErrors] = useState<Record<string, string>>({});
   const [importingHostedDocumentID, setImportingHostedDocumentID] = useState<string | null>(null);
+  const [hostedDownloadErrors, setHostedDownloadErrors] = useState<Record<string, string>>({});
+  const [downloadingHostedDocumentID, setDownloadingHostedDocumentID] = useState<string | null>(null);
 
   // Agent config state
   const [cfg, setCfg] = useState<AgentConfig>({
@@ -428,11 +463,15 @@ export default function AdminPage() {
     setLoadingHostedKnowledgeBase(true);
     setHostedKnowledgeBaseError("");
     try {
-      const result = await apiFetch<{ documents: HostedKnowledgeBaseDocument[] }>(
+      const result = await apiFetch<{
+        documents: HostedKnowledgeBaseDocument[];
+        uploads?: HostedDocumentUpload[];
+      }>(
         "/api/v1/admin/hosted-documents",
       );
       const documents = result.documents || [];
       setHostedKnowledgeBaseDocs(documents);
+      setHostedDocumentUploads(result.uploads || []);
       setSelectedHostedDocumentIDs((current) =>
         current.filter((id) => documents.some((document) => document.id === id))
       );
@@ -442,6 +481,115 @@ export default function AdminPage() {
       );
     } finally {
       setLoadingHostedKnowledgeBase(false);
+    }
+  }
+
+  async function uploadHostedDocument(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!hostedUploadFile || uploadingHostedFile) return;
+    setHostedUploadError("");
+    setHostedUploadNotice("");
+    if (hostedUploadFile.size > 20 * 1024 * 1024) {
+      setHostedUploadError("Files must be 20 MB or smaller.");
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", hostedUploadFile);
+    setUploadingHostedFile(true);
+    try {
+      const result = await apiFetch<{ upload: HostedDocumentUpload }>(
+        "/api/v1/admin/hosted-document-uploads",
+        { method: "POST", body: formData },
+      );
+      setHostedDocumentUploads((current) => [
+        result.upload,
+        ...current.filter((upload) => upload.id !== result.upload.id),
+      ]);
+      setHostedUploadFile(null);
+      if (hostedUploadInputRef.current) hostedUploadInputRef.current.value = "";
+      setHostedUploadNotice(
+        result.upload.status === "indexing"
+          ? "File attached to the hosted agent; ElevenLabs indexing is in progress."
+          : "File uploaded and attached to the hosted agent.",
+      );
+      await loadHostedKnowledgeBaseDocuments();
+    } catch (err) {
+      setHostedUploadError(
+        err instanceof Error ? err.message : "Could not upload the file to ElevenLabs.",
+      );
+    } finally {
+      setUploadingHostedFile(false);
+    }
+  }
+
+  async function retryHostedDocumentUpload(upload: HostedDocumentUpload) {
+    if (!upload.providerDocumentId || retryingHostedUploadID !== null) return;
+    setRetryingHostedUploadID(upload.id);
+    setHostedUploadErrors((current) => ({ ...current, [upload.id]: "" }));
+    try {
+      const result = await apiFetch<{ upload: HostedDocumentUpload }>(
+        `/api/v1/admin/hosted-document-uploads/${encodeURIComponent(upload.id)}/retry`,
+        { method: "POST", body: "{}" },
+      );
+      setHostedDocumentUploads((current) => [
+        result.upload,
+        ...current.filter((item) => item.id !== result.upload.id),
+      ]);
+      setHostedUploadNotice(
+        result.upload.status === "indexing"
+          ? "ElevenLabs indexing is still in progress."
+          : "Hosted upload is ready.",
+      );
+      await loadHostedKnowledgeBaseDocuments();
+    } catch (err) {
+      setHostedUploadErrors((current) => ({
+        ...current,
+        [upload.id]: err instanceof Error ? err.message : "Could not retry the hosted upload.",
+      }));
+    } finally {
+      setRetryingHostedUploadID(null);
+    }
+  }
+
+  async function downloadHostedKnowledgeBaseDocument(document: HostedKnowledgeBaseDocument) {
+    setDownloadingHostedDocumentID(document.id);
+    setHostedDownloadErrors((current) => ({ ...current, [document.id]: "" }));
+    try {
+      const response = await fetch(
+        `/api/v1/admin/hosted-documents/${encodeURIComponent(document.id)}/download`,
+        { credentials: "same-origin", cache: "no-store" },
+      );
+      if (!response.ok) {
+        let message = "Could not download the hosted source file.";
+        try {
+          const result = await response.json() as { error?: string };
+          if (result.error) message = result.error;
+        } catch {
+          // Keep the safe generic error when the response is not JSON.
+        }
+        throw new Error(message);
+      }
+
+      const blob = await response.blob();
+      const objectURL = URL.createObjectURL(blob);
+      const link = window.document.createElement("a");
+      link.href = objectURL;
+      link.download = downloadFilename(
+        response.headers.get("Content-Disposition"),
+        document.name || "hosted-document",
+      );
+      window.document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectURL), 0);
+    } catch (err) {
+      setHostedDownloadErrors((current) => ({
+        ...current,
+        [document.id]: err instanceof Error ? err.message : "Could not download the hosted source file.",
+      }));
+    } finally {
+      setDownloadingHostedDocumentID(null);
     }
   }
 
@@ -1348,6 +1496,89 @@ export default function AdminPage() {
                 {hostedKnowledgeBaseError && (
                   <p role="alert" className="text-xs text-rose-300">{hostedKnowledgeBaseError}</p>
                 )}
+                <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
+                  <div>
+                    <h4 className="text-sm font-semibold text-white">Upload directly to ElevenLabs</h4>
+                    <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                      This sends the original file to hosted Knowledge Base and does not create local RAG data.
+                      Direct uploads remain hosted when application RAG synchronization is disabled.
+                    </p>
+                  </div>
+                  <form onSubmit={(event) => void uploadHostedDocument(event)} className="flex flex-wrap items-center gap-3">
+                    <input
+                      ref={hostedUploadInputRef}
+                      type="file"
+                      accept=".pdf,.docx,.md,.markdown,.txt"
+                      aria-label="Upload file directly to hosted Knowledge Base"
+                      onChange={(event) => setHostedUploadFile(event.currentTarget.files?.[0] || null)}
+                      disabled={uploadingHostedFile}
+                      className="min-w-0 flex-1 text-xs text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-800 file:px-3 file:py-2 file:text-xs file:text-slate-200"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!hostedUploadFile || uploadingHostedFile}
+                      className="rounded-lg bg-cyan-700 px-3 py-2 text-xs font-medium text-white hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {uploadingHostedFile ? "Uploading..." : "Upload to hosted agent"}
+                    </button>
+                    <span className="text-xs text-slate-500">PDF, DOCX, Markdown, or TXT · 20 MB max</span>
+                  </form>
+                  {hostedUploadError && <p role="alert" className="text-xs text-rose-300">{hostedUploadError}</p>}
+                  {hostedUploadNotice && <p role="status" className="text-xs text-emerald-300">{hostedUploadNotice}</p>}
+                  {hostedDocumentUploads.length > 0 && (
+                    <div className="divide-y divide-slate-800/70">
+                      {hostedDocumentUploads.map((upload) => (
+                        <div key={upload.id} className="flex flex-wrap items-center gap-3 py-2.5">
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-medium text-slate-200">{upload.name}</p>
+                            <p className="truncate text-[11px] text-slate-500">{upload.filename}</p>
+                          </div>
+                          <span className={`text-xs ${
+                            upload.status === "ready"
+                              ? "text-emerald-300"
+                              : upload.status === "failed" || upload.status === "reconciliation_pending"
+                                ? "text-rose-300"
+                                : "text-amber-300"
+                          }`}>
+                            {upload.status === "reconciliation_pending"
+                              ? "Outcome uncertain"
+                              : upload.status === "indexing"
+                                ? "Indexing"
+                                : upload.status === "attaching"
+                                  ? "Attaching"
+                                  : upload.status === "creating"
+                                    ? "Creating"
+                                    : upload.status}
+                          </span>
+                          {upload.providerDocumentId && upload.status !== "ready" && (
+                            <button
+                              type="button"
+                              aria-label={`Retry hosted upload ${upload.name}`}
+                              onClick={() => void retryHostedDocumentUpload(upload)}
+                              disabled={retryingHostedUploadID !== null || uploadingHostedFile}
+                              className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              {retryingHostedUploadID === upload.id ? "Retrying..." : "Retry hosted upload"}
+                            </button>
+                          )}
+                          {upload.errorMessage && (
+                            <p className="basis-full text-xs text-rose-300">{upload.errorMessage}</p>
+                          )}
+                          {hostedUploadErrors[upload.id] && (
+                            <p role="alert" className="basis-full text-xs text-rose-300">
+                              {hostedUploadErrors[upload.id]}
+                            </p>
+                          )}
+                          {upload.status === "reconciliation_pending" && !upload.providerDocumentId && (
+                            <p className="basis-full text-xs text-amber-200">
+                              Check ElevenLabs before submitting this file again to avoid creating a duplicate.
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 {loadingHostedKnowledgeBase ? (
                   <p className="text-xs text-slate-400">Loading documents attached to the hosted agent...</p>
                 ) : hostedKnowledgeBaseDocs.length === 0 ? (
@@ -1356,6 +1587,7 @@ export default function AdminPage() {
                   <div className="divide-y divide-slate-800/70">
                     {hostedKnowledgeBaseDocs.map((document) => {
                       const importing = importingHostedDocumentID === document.id;
+                      const downloading = downloadingHostedDocumentID === document.id;
                       const canRetryIndexing = document.imported &&
                         document.localStatus === "failed" && document.localHasExtractedText;
                       return (
@@ -1382,6 +1614,18 @@ export default function AdminPage() {
                                 ? `Already imported · ${document.localStatus || "unknown"}`
                                 : "Available to import"}
                           </div>
+                          {document.type === "file" ? (
+                            <button
+                              type="button"
+                              onClick={() => void downloadHostedKnowledgeBaseDocument(document)}
+                              disabled={downloadingHostedDocumentID !== null || importingHostedDocumentID !== null || loadingHostedKnowledgeBase}
+                              className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              {downloading ? "Downloading..." : "Download original"}
+                            </button>
+                          ) : (
+                            <span className="text-xs text-slate-500">Original file unavailable</span>
+                          )}
                           {document.imported && document.localDocumentId && (
                             <button
                               type="button"
@@ -1403,6 +1647,11 @@ export default function AdminPage() {
                               {hostedImportErrors[document.id]}
                               {document.imported && !document.localHasExtractedText &&
                                 " Re-import the hosted source to retrieve its content again."}
+                            </p>
+                          )}
+                          {hostedDownloadErrors[document.id] && (
+                            <p role="alert" className="basis-full pl-7 text-xs text-rose-300">
+                                {hostedDownloadErrors[document.id]}
                             </p>
                           )}
                         </div>

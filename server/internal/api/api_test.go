@@ -34,6 +34,7 @@ type mockAllStore struct {
 	agentCfg        *AgentConfigRecord
 	voiceLangs      *agent.VoiceLanguageSettings
 	mcpServers      map[string]*MCPServerRecord
+	hostedUploads   map[string]*HostedDocumentUploadRecord
 	agentSkills     map[string]*skills.Skill
 	audits          []AuditLogRecord
 	ragStore        *mockRAGStore
@@ -46,6 +47,7 @@ func newMockAllStore() *mockAllStore {
 		sessions:        make(map[string]*auth.Session),
 		signalingTokens: make(map[string]*auth.SignalingToken),
 		mcpServers:      make(map[string]*MCPServerRecord),
+		hostedUploads:   make(map[string]*HostedDocumentUploadRecord),
 		agentSkills:     make(map[string]*skills.Skill),
 		ragStore:        newMockRAGStore(),
 		agentCfg: &AgentConfigRecord{
@@ -534,6 +536,72 @@ func (m *mockAllStore) DeleteMCPServer(_ context.Context, id string) error {
 	delete(m.mcpServers, id)
 	return nil
 }
+
+func (m *mockAllStore) CreateHostedDocumentUploadIntent(
+	_ context.Context,
+	rec *HostedDocumentUploadRecord,
+) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rec.ID == "" {
+		rec.ID = uuid.NewString()
+	}
+	if rec.Status == "" {
+		rec.Status = "creating"
+	}
+	now := time.Now()
+	rec.CreatedAt, rec.UpdatedAt = now, now
+	cp := *rec
+	m.hostedUploads[rec.ID] = &cp
+	return nil
+}
+
+func (m *mockAllStore) GetHostedDocumentUpload(
+	_ context.Context,
+	id string,
+) (*HostedDocumentUploadRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.hostedUploads[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := *rec
+	return &cp, nil
+}
+
+func (m *mockAllStore) ListHostedDocumentUploads(
+	_ context.Context,
+	agentID string,
+) ([]HostedDocumentUploadRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var uploads []HostedDocumentUploadRecord
+	for _, rec := range m.hostedUploads {
+		if rec.AgentID == agentID {
+			uploads = append(uploads, *rec)
+		}
+	}
+	return uploads, nil
+}
+
+func (m *mockAllStore) UpdateHostedDocumentUpload(
+	_ context.Context,
+	rec *HostedDocumentUploadRecord,
+) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	existing, ok := m.hostedUploads[rec.ID]
+	if !ok {
+		return ErrNotFound
+	}
+	rec.CreatedAt = existing.CreatedAt
+	rec.UpdatedAt = time.Now()
+	cp := *rec
+	m.hostedUploads[rec.ID] = &cp
+	return nil
+}
+
 func cloneTestSkill(skill *skills.Skill) *skills.Skill {
 	cp := *skill
 	cp.AllowedTools = append([]string(nil), skill.AllowedTools...)

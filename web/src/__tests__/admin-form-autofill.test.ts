@@ -31,6 +31,11 @@ const mcpMocks = vi.hoisted(() => ({
   hostedLanguageError: "",
   documents: [] as Record<string, unknown>[],
   hostedDocuments: [] as Record<string, unknown>[],
+  hostedUploads: [] as Record<string, unknown>[],
+  hostedUploadCalls: [] as string[],
+  hostedUploadRetries: [] as string[],
+  hostedUploadStatus: "ready",
+  hostedUploadError: "",
   hostedImportCalls: [] as string[],
   hostedSyncCalls: 0,
   hostedSyncError: "",
@@ -60,7 +65,37 @@ vi.mock("@/lib/api-client", () => ({
       return { ok: true, message: "Private RAG-only agent verified. Test grounding and playback separately." };
     }
     if (path.endsWith("/users")) return { users: [] };
-    if (path.endsWith("/hosted-documents")) return { documents: mcpMocks.hostedDocuments };
+    if (path.includes("/hosted-document-uploads/") && path.endsWith("/retry")) {
+      const uploadID = path.split("/").at(-2) || "";
+      mcpMocks.hostedUploadRetries.push(uploadID);
+      const upload = mcpMocks.hostedUploads.find((item) => item.id === uploadID) || {};
+      const updated = { ...upload, status: "ready", errorMessage: "" };
+      mcpMocks.hostedUploads = mcpMocks.hostedUploads.map((item) =>
+        item.id === uploadID ? updated : item
+      );
+      return { upload: updated };
+    }
+    if (path === "/api/v1/admin/hosted-document-uploads" && options?.method === "POST") {
+      if (mcpMocks.hostedUploadError) throw new Error(mcpMocks.hostedUploadError);
+      const formData = options.body as FormData;
+      const file = formData.get("file") as File;
+      mcpMocks.hostedUploadCalls.push(file.name);
+      const upload = {
+        id: "upload-direct-1",
+        providerDocumentId: "provider-file-1",
+        name: file.name,
+        filename: file.name,
+        mimeType: file.type || "text/plain",
+        sizeBytes: file.size,
+        status: mcpMocks.hostedUploadStatus,
+      };
+      mcpMocks.hostedUploads = [upload, ...mcpMocks.hostedUploads];
+      return { upload };
+    }
+    if (path === "/api/v1/admin/hosted-document-uploads") return { uploads: mcpMocks.hostedUploads };
+    if (path.endsWith("/hosted-documents")) {
+      return { documents: mcpMocks.hostedDocuments, uploads: mcpMocks.hostedUploads };
+    }
     if (path.includes("/hosted-documents/") && path.endsWith("/import")) {
       const hostedDocumentID = path.split("/").at(-2) || "";
       mcpMocks.hostedImportCalls.push(hostedDocumentID);
@@ -209,6 +244,11 @@ describe("admin form autofill settings", () => {
     mcpMocks.hostedLanguageError = "";
     mcpMocks.documents = [];
     mcpMocks.hostedDocuments = [];
+    mcpMocks.hostedUploads = [];
+    mcpMocks.hostedUploadCalls = [];
+    mcpMocks.hostedUploadRetries = [];
+    mcpMocks.hostedUploadStatus = "ready";
+    mcpMocks.hostedUploadError = "";
     mcpMocks.hostedImportCalls = [];
     mcpMocks.hostedSyncCalls = 0;
     mcpMocks.hostedSyncError = "";
@@ -414,6 +454,118 @@ describe("admin form autofill settings", () => {
     expect(Array.from(container.querySelectorAll("button")).some((button) =>
       button.textContent?.trim() === "Re-import snapshot"
     )).toBe(true);
+  });
+
+  it("offers original downloads only for hosted files and displays download errors", async () => {
+    mcpMocks.agentConfig = { mode: "elevenlabs_agent", elevenLabsAgentId: "agent_fixture" };
+    mcpMocks.hostedDocuments = [
+      { id: "hosted-file", name: "Hosted policy", type: "file", imported: false, localHasExtractedText: false },
+      { id: "hosted-text", name: "Hosted text", type: "text", imported: false, localHasExtractedText: false },
+      { id: "hosted-url", name: "Hosted URL", type: "url", imported: false, localHasExtractedText: false },
+    ];
+    const downloadFetch = vi.fn(async () => ({
+      ok: false,
+      json: async () => ({ error: "The hosted source file is unavailable." }),
+    }));
+    vi.stubGlobal("fetch", downloadFetch);
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((button) => button.textContent?.includes("RAG Knowledge"))
+        ?.click();
+    });
+
+    const downloadButton = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Download original",
+    );
+    expect(downloadButton).toBeDefined();
+    expect(container.textContent).toContain("Original file unavailable");
+    await act(async () => downloadButton?.click());
+
+    expect(downloadFetch).toHaveBeenCalledWith(
+      "/api/v1/admin/hosted-documents/hosted-file/download",
+      expect.objectContaining({ credentials: "same-origin", cache: "no-store" }),
+    );
+    expect(container.textContent).toContain("The hosted source file is unavailable.");
+  });
+
+  it("uploads directly to ElevenLabs when application RAG sync is disabled", async () => {
+    mcpMocks.agentConfig = {
+      mode: "elevenlabs_agent",
+      elevenLabsAgentId: "agent_fixture",
+      elevenLabsRagSyncEnabled: false,
+    };
+    mcpMocks.hostedUploadStatus = "indexing";
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((button) => button.textContent?.includes("RAG Knowledge"))
+        ?.click();
+    });
+
+    expect(container.textContent).toContain("Direct uploads remain hosted when application RAG synchronization is disabled");
+    const input = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Upload file directly to hosted Knowledge Base"]',
+    );
+    expect(input).not.toBeNull();
+    const file = new File(["hosted policy"], "guide.txt", { type: "text/plain" });
+    Object.defineProperty(input, "files", { configurable: true, value: [file] });
+    await act(async () => input?.dispatchEvent(new Event("change", { bubbles: true })));
+    const submit = Array.from(container.querySelectorAll("button"))
+      .find((button) => button.textContent?.trim() === "Upload to hosted agent");
+    await act(async () => submit?.click());
+
+    expect(mcpMocks.hostedUploadCalls).toEqual(["guide.txt"]);
+    expect(mcpMocks.hostedUploads[0]).toMatchObject({ status: "indexing", filename: "guide.txt" });
+    expect(container.textContent).toContain("ElevenLabs indexing is in progress.");
+    expect(container.textContent).toContain("Indexing");
+    expect(mcpMocks.documents).toHaveLength(0);
+  });
+
+  it("offers retry only for hosted uploads with a known provider ID", async () => {
+    mcpMocks.agentConfig = { mode: "elevenlabs_agent", elevenLabsAgentId: "agent_fixture" };
+    mcpMocks.hostedUploads = [
+      {
+        id: "known-upload",
+        providerDocumentId: "provider-file",
+        name: "Known file",
+        filename: "known.txt",
+        status: "failed",
+        errorMessage: "Attachment verification failed.",
+      },
+      {
+        id: "uncertain-upload",
+        name: "Uncertain file",
+        filename: "uncertain.txt",
+        status: "reconciliation_pending",
+        errorMessage: "Provider outcome is uncertain.",
+      },
+    ];
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => root.render(createElement(AdminPage)));
+    await act(async () => {
+      Array.from(container.querySelectorAll("button"))
+        .find((button) => button.textContent?.includes("RAG Knowledge"))
+        ?.click();
+    });
+
+    const retryButtons = Array.from(container.querySelectorAll("button"))
+      .filter((button) => button.textContent?.trim() === "Retry hosted upload");
+    expect(retryButtons).toHaveLength(1);
+    expect(container.textContent).toContain("Attachment verification failed.");
+    expect(container.textContent).toContain("Check ElevenLabs before submitting this file again");
+    await act(async () => retryButtons[0].click());
+    expect(mcpMocks.hostedUploadRetries).toEqual(["known-upload"]);
+    expect(container.textContent).toContain("Hosted upload is ready.");
   });
 
   it("shows upload and processing progress, then clears it and preserves the error notice on failure", async () => {

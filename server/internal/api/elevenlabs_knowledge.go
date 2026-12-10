@@ -1,14 +1,20 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +22,7 @@ import (
 
 	"aegis-voice/server/internal/rag"
 	"aegis-voice/server/internal/security"
+	"github.com/google/uuid"
 	htmlparser "golang.org/x/net/html"
 )
 
@@ -28,7 +35,10 @@ const (
 	hostedKnowledgeBasePageSize   = 100
 	hostedKnowledgeBaseMaxPages   = 100
 	maxHostedDocumentContentBytes = 1 << 20
+	maxHostedSourceFileBytes      = rag.DefaultMaxUploadBytes
 )
+
+var errHostedSourceFileTooLarge = errors.New("hosted source file exceeds the download size limit")
 
 type adminHostedKnowledgeBaseDocument struct {
 	ID              string `json:"id"`
@@ -38,6 +48,9 @@ type adminHostedKnowledgeBaseDocument struct {
 	LocalDocumentID string `json:"localDocumentId,omitempty"`
 	LocalStatus     string `json:"localStatus,omitempty"`
 	LocalHasText    bool   `json:"localHasExtractedText"`
+	DirectUploadID  string `json:"directUploadId,omitempty"`
+	DirectStatus    string `json:"directUploadStatus,omitempty"`
+	DirectError     string `json:"directUploadError,omitempty"`
 }
 
 type hostedKnowledgeBaseContent struct {
@@ -46,6 +59,14 @@ type hostedKnowledgeBaseContent struct {
 	Type               string `json:"type"`
 	ExtractedInnerHTML string `json:"extracted_inner_html"`
 	ContentFormat      string `json:"content_format"`
+	Filename           string `json:"filename"`
+}
+
+type hostedKnowledgeBaseFileDetails struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Filename string `json:"filename"`
 }
 
 func (s *Server) HandleListHostedKnowledgeBaseDocuments(w http.ResponseWriter, r *http.Request) {
@@ -102,7 +123,25 @@ func (s *Server) HandleListHostedKnowledgeBaseDocuments(w http.ResponseWriter, r
 		items[i].LocalStatus = doc.Status
 		items[i].LocalHasText = doc.HasExtractedText
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"documents": items})
+	uploads, err := s.adminStore.ListHostedDocumentUploads(ctx, config.ElevenLabsAgentID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted upload status"})
+		return
+	}
+	uploadsByProviderID := make(map[string]HostedDocumentUploadRecord, len(uploads))
+	for _, upload := range uploads {
+		if upload.ProviderDocumentID != "" {
+			uploadsByProviderID[upload.ProviderDocumentID] = upload
+		}
+	}
+	for i := range items {
+		if upload, ok := uploadsByProviderID[items[i].ID]; ok {
+			items[i].DirectUploadID = upload.ID
+			items[i].DirectStatus = upload.Status
+			items[i].DirectError = upload.ErrorMessage
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"documents": items, "uploads": uploads})
 }
 
 func (s *Server) HandleGetHostedKnowledgeBaseDocumentContent(w http.ResponseWriter, r *http.Request) {
@@ -144,6 +183,275 @@ func (s *Server) HandleGetHostedKnowledgeBaseDocumentContent(w http.ResponseWrit
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"document": content})
+}
+
+func (s *Server) HandleDownloadHostedKnowledgeBaseDocument(w http.ResponseWriter, r *http.Request) {
+	config, err := s.adminStore.GetAgentConfig(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted agent configuration"})
+		return
+	}
+	if config == nil || config.Mode != "elevenlabs_agent" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Switch to hosted mode before downloading Knowledge Base documents."})
+		return
+	}
+	docID := r.PathValue("id")
+	if !validHostedID(docID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid hosted document ID"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), hostedDocumentSyncTimeout)
+	defer cancel()
+	agent, key, client, err := s.hostedKnowledgeBaseAgent(ctx, config)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	attachedIDs, err := attachedHostedKnowledgeBaseIDs(agent)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if _, attached := attachedIDs[docID]; !attached {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "document is not attached to the configured hosted agent"})
+		return
+	}
+
+	var details hostedKnowledgeBaseFileDetails
+	detailsPath := "/v1/convai/knowledge-base/" + url.PathEscape(docID) + "?agent_id=" +
+		url.QueryEscape(config.ElevenLabsAgentID)
+	if err := hostedRequest(ctx, client, key, detailsPath, &details); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if details.ID != docID || details.Type != "file" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Original source files are available only for file-type Knowledge Base documents."})
+		return
+	}
+	filename := hostedSourceFilename(details.Filename)
+	if filename == "" {
+		filename = hostedSourceFilename(details.Name)
+	}
+	if filename == "" {
+		filename = "hosted-document"
+	}
+
+	var source struct {
+		SignedURL string `json:"signed_url"`
+	}
+	sourcePath := "/v1/convai/knowledge-base/" + url.PathEscape(docID) + "/source-file-url"
+	if err := hostedRequest(ctx, client, key, sourcePath, &source); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	data, err := downloadHostedSourceFile(ctx, newHostedSourceFileClient(s.allowPrivate), source.SignedURL, s.allowPrivate)
+	if errors.Is(err, errHostedSourceFileTooLarge) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "hosted source file exceeds the download size limit"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not safely download the hosted source file"})
+		return
+	}
+
+	disposition := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+	if disposition == "" {
+		disposition = `attachment; filename="hosted-document"`
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) HandleUploadHostedDocument(w http.ResponseWriter, r *http.Request) {
+	config, err := s.adminStore.GetAgentConfig(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted agent configuration"})
+		return
+	}
+	if config == nil || config.Mode != "elevenlabs_agent" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Switch to hosted mode before uploading Knowledge Base documents."})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, rag.DefaultMaxUploadBytes+(1<<20))
+	if err := r.ParseMultipartForm(rag.DefaultMaxUploadBytes); err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "upload exceeds maximum size"})
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing file field"})
+		return
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, rag.DefaultMaxUploadBytes+1))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed to read file"})
+		return
+	}
+	_, mimeType, err := rag.ValidateUpload(header.Filename, data, rag.DefaultMaxUploadBytes)
+	if err != nil {
+		if errors.Is(err, rag.ErrPayloadTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	filename := hostedSourceFilename(header.Filename)
+	if filename == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid filename"})
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		name = strings.TrimSuffix(filename, filepath.Ext(filename))
+	}
+	if len(name) > 256 || strings.ContainsRune(name, '\x00') || !utf8.ValidString(name) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid document name"})
+		return
+	}
+	if !validHostedID(config.ElevenLabsAgentID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Configure a valid private ElevenLabs agent ID."})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), hostedDocumentImportTimeout)
+	defer cancel()
+	_, key, client, err := s.hostedKnowledgeBaseAgent(ctx, config)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	sum := sha256.Sum256(data)
+	upload := &HostedDocumentUploadRecord{
+		AgentID:    config.ElevenLabsAgentID,
+		Name:       name,
+		Filename:   filename,
+		MimeType:   mimeType,
+		SizeBytes:  int64(len(data)),
+		SHA256Hash: hex.EncodeToString(sum[:]),
+		Status:     "creating",
+	}
+	if err := s.adminStore.CreateHostedDocumentUploadIntent(ctx, upload); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not record hosted upload intent"})
+		return
+	}
+
+	providerID, ambiguous, err := createHostedKnowledgeBaseFile(
+		ctx, client, key, filename, mimeType, name, data,
+	)
+	if err != nil {
+		status := "failed"
+		if ambiguous {
+			status = "reconciliation_pending"
+		}
+		if saveErr := s.setHostedDocumentUploadState(ctx, upload, status, err); saveErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hosted upload failed and its state could not be saved"})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": upload.ErrorMessage, "upload": upload})
+		return
+	}
+	upload.ProviderDocumentID = providerID
+	if err := s.setHostedDocumentUploadState(ctx, upload, "attaching", nil); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hosted file was created but its provider ID could not be saved"})
+		return
+	}
+	if err := s.finishHostedDocumentUpload(ctx, config, upload); err != nil {
+		if saveErr := s.setHostedDocumentUploadState(ctx, upload, "failed", err); saveErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hosted upload failed and its state could not be saved"})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": upload.ErrorMessage, "upload": upload})
+		return
+	}
+	s.audit(r.Context(), r, "admin.rag.hosted_file_upload", "hosted_document", providerID, "success", map[string]any{
+		"filename": filename, "status": upload.Status,
+	})
+	statusCode := http.StatusCreated
+	if upload.Status == "indexing" {
+		statusCode = http.StatusAccepted
+	}
+	writeJSON(w, statusCode, map[string]any{"upload": upload})
+}
+
+func (s *Server) HandleListHostedDocumentUploads(w http.ResponseWriter, r *http.Request) {
+	config, err := s.adminStore.GetAgentConfig(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted agent configuration"})
+		return
+	}
+	if config == nil || config.Mode != "elevenlabs_agent" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Switch to hosted mode to view hosted uploads."})
+		return
+	}
+	uploads, err := s.adminStore.ListHostedDocumentUploads(r.Context(), config.ElevenLabsAgentID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted uploads"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"uploads": uploads})
+}
+
+func (s *Server) HandleRetryHostedDocumentUpload(w http.ResponseWriter, r *http.Request) {
+	config, err := s.adminStore.GetAgentConfig(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted agent configuration"})
+		return
+	}
+	if config == nil || config.Mode != "elevenlabs_agent" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Switch to hosted mode before retrying hosted uploads."})
+		return
+	}
+	uploadID := r.PathValue("id")
+	if _, err := uuid.Parse(uploadID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid hosted upload ID"})
+		return
+	}
+	upload, err := s.adminStore.GetHostedDocumentUpload(r.Context(), uploadID)
+	if errors.Is(err, ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "hosted upload not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load hosted upload"})
+		return
+	}
+	if upload.AgentID != config.ElevenLabsAgentID {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "hosted upload not found"})
+		return
+	}
+	if upload.ProviderDocumentID == "" {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  "This upload has no verified provider ID. Reconcile it in ElevenLabs before starting another upload.",
+			"upload": upload,
+		})
+		return
+	}
+	if upload.Status == "ready" {
+		writeJSON(w, http.StatusOK, map[string]any{"upload": upload})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), hostedDocumentSyncTimeout)
+	defer cancel()
+	if err := s.finishHostedDocumentUpload(ctx, config, upload); err != nil {
+		if saveErr := s.setHostedDocumentUploadState(ctx, upload, "failed", err); saveErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "hosted retry failed and its state could not be saved"})
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": upload.ErrorMessage, "upload": upload})
+		return
+	}
+	statusCode := http.StatusOK
+	if upload.Status == "indexing" {
+		statusCode = http.StatusAccepted
+	}
+	writeJSON(w, statusCode, map[string]any{"upload": upload})
 }
 
 func (s *Server) HandleImportHostedKnowledgeBaseDocument(w http.ResponseWriter, r *http.Request) {
@@ -212,6 +520,282 @@ func (s *Server) HandleImportHostedKnowledgeBaseDocument(w http.ResponseWriter, 
 	}
 	s.audit(r.Context(), r, "admin.rag.hosted_import", "document", doc.ID, "success", map[string]any{"status": doc.Status})
 	writeJSON(w, http.StatusOK, map[string]any{"document": doc})
+}
+
+func hostedSourceFilename(filename string) string {
+	filename = strings.ReplaceAll(filename, `\`, "/")
+	filename = filepath.Base(filename)
+	filename = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, filename)
+	if filename == "." || filename == "/" {
+		return ""
+	}
+	return strings.TrimSpace(filename)
+}
+
+func newHostedSourceFileClient(allowPrivate bool) *http.Client {
+	client := security.NewSafeHTTPClient(allowPrivate, hostedDocumentSyncTimeout)
+	policy := security.SSRFPolicy{AllowPrivate: allowPrivate}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 || req.URL.Scheme != "https" || req.URL.User != nil {
+			return errors.New("unsafe hosted source file redirect")
+		}
+		if _, err := policy.ValidateHTTPURL(req.URL.String()); err != nil {
+			return errors.New("unsafe hosted source file redirect")
+		}
+		return nil
+	}
+	return client
+}
+
+func downloadHostedSourceFile(
+	ctx context.Context,
+	client *http.Client,
+	rawURL string,
+	allowPrivate bool,
+) ([]byte, error) {
+	sourceURL, err := url.Parse(rawURL)
+	if err != nil || sourceURL.Scheme != "https" || sourceURL.Hostname() == "" || sourceURL.User != nil {
+		return nil, errors.New("ElevenLabs returned an invalid source file URL.")
+	}
+	policy := security.SSRFPolicy{AllowPrivate: allowPrivate}
+	if _, err := policy.ValidateHTTPURL(rawURL); err != nil {
+		return nil, errors.New("ElevenLabs returned an unsafe source file URL.")
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL.String(), nil)
+	if err != nil {
+		return nil, errors.New("Could not prepare the hosted source file request.")
+	}
+	request.Header.Set("Accept-Encoding", "identity")
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, errors.New("Could not retrieve the hosted source file.")
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, errors.New("ElevenLabs could not provide the hosted source file.")
+	}
+	if response.ContentLength > maxHostedSourceFileBytes {
+		return nil, errHostedSourceFileTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxHostedSourceFileBytes+1))
+	if err != nil {
+		return nil, errors.New("Could not read the hosted source file.")
+	}
+	if int64(len(data)) > maxHostedSourceFileBytes {
+		return nil, errHostedSourceFileTooLarge
+	}
+	return data, nil
+}
+
+func createHostedKnowledgeBaseFile(
+	ctx context.Context,
+	client *http.Client,
+	key, filename, mimeType, name string,
+	data []byte,
+) (string, bool, error) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	headers := make(textproto.MIMEHeader)
+	headers.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{
+		"name": "file", "filename": filename,
+	}))
+	headers.Set("Content-Type", mimeType)
+	part, err := writer.CreatePart(headers)
+	if err != nil {
+		return "", false, errors.New("Could not prepare the ElevenLabs file upload.")
+	}
+	if _, err := part.Write(data); err != nil {
+		return "", false, errors.New("Could not prepare the ElevenLabs file upload.")
+	}
+	if err := writer.WriteField("name", name); err != nil {
+		return "", false, errors.New("Could not prepare the ElevenLabs file upload.")
+	}
+	if err := writer.Close(); err != nil {
+		return "", false, errors.New("Could not prepare the ElevenLabs file upload.")
+	}
+	request, err := http.NewRequestWithContext(
+		ctx, http.MethodPost, strings.TrimRight(elevenLabsAdminAPIBaseURL, "/")+"/v1/convai/knowledge-base/file",
+		&body,
+	)
+	if err != nil {
+		return "", false, errors.New("Could not prepare the ElevenLabs file upload.")
+	}
+	request.Header.Set("xi-api-key", key)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	response, err := client.Do(request)
+	if err != nil {
+		return "", true, errors.New("ElevenLabs upload outcome is uncertain; reconcile the Knowledge Base before retrying.")
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		ambiguous := response.StatusCode >= http.StatusInternalServerError ||
+			response.StatusCode >= http.StatusMultipleChoices && response.StatusCode < http.StatusBadRequest
+		return "", ambiguous, &hostedProviderError{status: response.StatusCode}
+	}
+	const maxHostedFileCreateResponseBytes = 2 << 20
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxHostedFileCreateResponseBytes+1))
+	if err != nil || len(responseBody) > maxHostedFileCreateResponseBytes {
+		return "", true, errors.New("ElevenLabs upload outcome is uncertain; reconcile the Knowledge Base before retrying.")
+	}
+	var result struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(responseBody, &result); err != nil || !validHostedID(result.ID) {
+		return "", true, errors.New("ElevenLabs upload outcome is uncertain; reconcile the Knowledge Base before retrying.")
+	}
+	return result.ID, false, nil
+}
+
+func hostedKnowledgeBaseWithDirectUpload(
+	currentEntries []json.RawMessage,
+	docID, name string,
+) ([]json.RawMessage, error) {
+	entries := make([]json.RawMessage, 0, len(currentEntries)+1)
+	for _, raw := range currentEntries {
+		var entry hostedKnowledgeBaseEntry
+		if err := json.Unmarshal(raw, &entry); err != nil || !validHostedID(entry.ID) {
+			return nil, errors.New("ElevenLabs returned an invalid Knowledge Base entry.")
+		}
+		if entry.ID == docID {
+			if entry.Type != "file" {
+				return nil, errors.New("The hosted upload ID conflicts with a non-file Knowledge Base entry.")
+			}
+			return currentEntries, nil
+		}
+		entries = append(entries, raw)
+	}
+	entry, err := json.Marshal(hostedKnowledgeBaseEntry{
+		ID:        docID,
+		Name:      name,
+		Type:      "file",
+		UsageMode: "auto",
+	})
+	if err != nil {
+		return nil, errors.New("Could not encode the hosted Knowledge Base configuration.")
+	}
+	return append(entries, entry), nil
+}
+
+func (s *Server) setHostedDocumentUploadState(
+	ctx context.Context,
+	upload *HostedDocumentUploadRecord,
+	status string,
+	stateErr error,
+) error {
+	upload.Status = status
+	upload.ErrorMessage = ""
+	if stateErr != nil {
+		upload.ErrorMessage = security.RedactString(stateErr.Error())
+	}
+	err := s.adminStore.UpdateHostedDocumentUpload(ctx, upload)
+	if err != nil && ctx.Err() != nil {
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostedSyncStateSaveTimeout)
+		defer cancel()
+		err = s.adminStore.UpdateHostedDocumentUpload(persistCtx, upload)
+	}
+	if err != nil {
+		return errors.New("Could not save hosted upload status.")
+	}
+	return nil
+}
+
+func (s *Server) finishHostedDocumentUpload(
+	ctx context.Context,
+	config *AgentConfigRecord,
+	upload *HostedDocumentUploadRecord,
+) error {
+	if !validHostedID(upload.ProviderDocumentID) || upload.AgentID != config.ElevenLabsAgentID {
+		return errors.New("The hosted upload reference is invalid.")
+	}
+	if err := s.setHostedDocumentUploadState(ctx, upload, "attaching", nil); err != nil {
+		return err
+	}
+	agent, key, client, err := s.hostedKnowledgeBaseAgent(ctx, config)
+	if err != nil {
+		return err
+	}
+	prompt := agent.Conversation.Agent.Prompt
+	knowledgeBase, err := hostedKnowledgeBaseWithDirectUpload(
+		prompt.KnowledgeBase,
+		upload.ProviderDocumentID,
+		upload.Name,
+	)
+	if err != nil {
+		return err
+	}
+	ragSettings, err := hostedRAGSettings(prompt.RAG)
+	if err != nil {
+		return err
+	}
+	agentPath := "/v1/convai/agents/" + url.PathEscape(config.ElevenLabsAgentID)
+	payload := map[string]any{
+		"conversation_config": map[string]any{
+			"agent": map[string]any{
+				"prompt": map[string]any{
+					"knowledge_base": knowledgeBase,
+					"rag":            ragSettings,
+				},
+			},
+		},
+	}
+	if err := hostedPatch(ctx, client, key, agentPath, payload); err != nil {
+		return err
+	}
+	verified, err := loadHostedAgent(ctx, client, key, config.ElevenLabsAgentID)
+	if err != nil {
+		return fmt.Errorf("Hosted Knowledge Base update could not be verified: %w", err)
+	}
+	if err := verifyHostedKnowledgeBase(
+		verified.Conversation.Agent.Prompt.KnowledgeBase,
+		knowledgeBase,
+		map[string]struct{}{upload.ProviderDocumentID: {}},
+	); err != nil {
+		return err
+	}
+	fileAttached := false
+	for _, raw := range verified.Conversation.Agent.Prompt.KnowledgeBase {
+		var entry hostedKnowledgeBaseEntry
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return errors.New("ElevenLabs returned an invalid Knowledge Base entry.")
+		}
+		if entry.ID == upload.ProviderDocumentID {
+			if entry.Type != "file" {
+				return errors.New("The uploaded Knowledge Base document was not verified as a file.")
+			}
+			fileAttached = true
+			break
+		}
+	}
+	if !fileAttached {
+		return errors.New("Hosted Knowledge Base file attachment could not be verified.")
+	}
+	var verifiedRAG struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.Unmarshal(verified.Conversation.Agent.Prompt.RAG, &verifiedRAG); err != nil || !verifiedRAG.Enabled {
+		return errors.New("Hosted RAG enablement could not be verified.")
+	}
+
+	status := "ready"
+	if upload.SizeBytes >= hostedRAGMinimumBytes {
+		if err := s.setHostedDocumentUploadState(ctx, upload, "indexing", nil); err != nil {
+			return err
+		}
+		indexStatus, err := computeHostedRAGIndex(ctx, client, key, upload.ProviderDocumentID)
+		if err != nil {
+			return err
+		}
+		if indexStatus == "indexing" {
+			status = "indexing"
+		}
+	}
+	return s.setHostedDocumentUploadState(ctx, upload, status, nil)
 }
 
 func normalizeHostedKnowledgeBaseContent(content *hostedKnowledgeBaseContent) (string, error) {

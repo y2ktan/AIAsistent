@@ -92,6 +92,14 @@ func (s *Server) Router() http.Handler {
 	mux.Handle("DELETE /api/v1/admin/documents/{id}", admin(s.HandleDeleteDocument))
 	mux.Handle("GET /api/v1/admin/hosted-documents", admin(s.HandleListHostedKnowledgeBaseDocuments))
 	mux.Handle("GET /api/v1/admin/hosted-documents/{id}/content", admin(s.HandleGetHostedKnowledgeBaseDocumentContent))
+	mux.Handle("GET /api/v1/admin/hosted-documents/{id}/download", admin(s.HandleDownloadHostedKnowledgeBaseDocument))
+	mux.Handle("POST /api/v1/admin/hosted-document-uploads",
+		auth.RateLimitMiddleware(uploadLimiter, auth.ClientIP)(admin(s.HandleUploadHostedDocument)),
+	)
+	mux.Handle("GET /api/v1/admin/hosted-document-uploads", admin(s.HandleListHostedDocumentUploads))
+	mux.Handle("POST /api/v1/admin/hosted-document-uploads/{id}/retry",
+		auth.RateLimitMiddleware(uploadLimiter, auth.ClientIP)(admin(s.HandleRetryHostedDocumentUpload)),
+	)
 	mux.Handle("POST /api/v1/admin/hosted-documents/{id}/import",
 		auth.RateLimitMiddleware(uploadLimiter, auth.ClientIP)(admin(s.HandleImportHostedKnowledgeBaseDocument)),
 	)

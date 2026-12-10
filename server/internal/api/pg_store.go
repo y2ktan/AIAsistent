@@ -435,6 +435,100 @@ func (s *PGAdminStore) DeleteMCPServer(ctx context.Context, id string) error {
 	return nil
 }
 
+const hostedDocumentUploadColumns = `
+	id::text, agent_id, provider_document_id, name, filename, mime_type,
+	size_bytes, sha256_hash, status, error_message, created_at, updated_at
+`
+
+func scanHostedDocumentUpload(row rowScanner) (*HostedDocumentUploadRecord, error) {
+	var rec HostedDocumentUploadRecord
+	if err := row.Scan(
+		&rec.ID, &rec.AgentID, &rec.ProviderDocumentID, &rec.Name, &rec.Filename, &rec.MimeType,
+		&rec.SizeBytes, &rec.SHA256Hash, &rec.Status, &rec.ErrorMessage, &rec.CreatedAt, &rec.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (s *PGAdminStore) CreateHostedDocumentUploadIntent(
+	ctx context.Context,
+	rec *HostedDocumentUploadRecord,
+) error {
+	if rec.Status == "" {
+		rec.Status = "creating"
+	}
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO hosted_document_uploads (
+			agent_id, provider_document_id, name, filename, mime_type, size_bytes,
+			sha256_hash, status, error_message
+		)
+		VALUES ($1, '', $2, $3, $4, $5, $6, $7, $8)
+		RETURNING id::text, created_at, updated_at
+	`, rec.AgentID, rec.Name, rec.Filename, rec.MimeType, rec.SizeBytes, rec.SHA256Hash, rec.Status, rec.ErrorMessage).
+		Scan(&rec.ID, &rec.CreatedAt, &rec.UpdatedAt)
+}
+
+func (s *PGAdminStore) GetHostedDocumentUpload(
+	ctx context.Context,
+	id string,
+) (*HostedDocumentUploadRecord, error) {
+	rec, err := scanHostedDocumentUpload(s.pool.QueryRow(ctx, `
+		SELECT `+hostedDocumentUploadColumns+`
+		FROM hosted_document_uploads
+		WHERE id = $1::uuid
+	`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return rec, err
+}
+
+func (s *PGAdminStore) ListHostedDocumentUploads(
+	ctx context.Context,
+	agentID string,
+) ([]HostedDocumentUploadRecord, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+hostedDocumentUploadColumns+`
+		FROM hosted_document_uploads
+		WHERE agent_id = $1
+		ORDER BY created_at ASC, id ASC
+	`, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var uploads []HostedDocumentUploadRecord
+	for rows.Next() {
+		rec, err := scanHostedDocumentUpload(rows)
+		if err != nil {
+			return nil, err
+		}
+		uploads = append(uploads, *rec)
+	}
+	return uploads, rows.Err()
+}
+
+func (s *PGAdminStore) UpdateHostedDocumentUpload(
+	ctx context.Context,
+	rec *HostedDocumentUploadRecord,
+) error {
+	err := s.pool.QueryRow(ctx, `
+		UPDATE hosted_document_uploads SET
+			provider_document_id = $2, name = $3, filename = $4, mime_type = $5,
+			size_bytes = $6, sha256_hash = $7, status = $8, error_message = $9,
+			updated_at = NOW()
+		WHERE id = $1::uuid
+		RETURNING created_at, updated_at
+	`, rec.ID, rec.ProviderDocumentID, rec.Name, rec.Filename, rec.MimeType,
+		rec.SizeBytes, rec.SHA256Hash, rec.Status, rec.ErrorMessage).
+		Scan(&rec.CreatedAt, &rec.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
 const agentSkillColumns = `
 	id::text, name, description, instructions, reference_files, allowed_tools,
 	source_format, filename, size_bytes, sha256_hash, enabled, uploaded_by::text,
