@@ -14,6 +14,7 @@
 
 - [x] 3.1 Add an accessible native-only output-route control distinct from mute/unmute and wire it to the shared bridge in backend and hosted voice modes; verify UI tests cover route labels, route errors, and browser behavior.
 - [x] 3.2 Document mobile route-control behavior and limitations for users, then verify the documentation matches the native feature detection and headset behavior.
+- [x] 3.3 Add a browser output-device picker when `selectAudioOutput()` and `setSinkId()` are both supported; apply it to backend and hosted playback and clearly describe handset routing as best-effort.
 
 ## 4. Device integration verification
 

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api-client";
+import { useBrowserAudioOutput } from "@/hooks/useBrowserAudioOutput";
 import { useNativeAudioRoute } from "@/hooks/useNativeAudioRoute";
 import {
   AdaptiveVAD,
@@ -89,6 +90,7 @@ export function parseRTCEvent(raw: string): RTCEventPayload | null {
 export function useVoiceAgentRTC() {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const browserAudioOutput = useBrowserAudioOutput(connected);
   const nativeAudioRoute = useNativeAudioRoute(connected);
   const [agentState, setAgentState] = useState<AgentState>("idle");
   const [assistantName, setAssistantName] = useState(DEFAULT_ASSISTANT_NAME);
@@ -623,6 +625,7 @@ export function useVoiceAgentRTC() {
     toggleSpeaker,
     toggleCamera,
     getAudioEnergy,
+    ...browserAudioOutput,
     ...nativeAudioRoute,
   };
 }

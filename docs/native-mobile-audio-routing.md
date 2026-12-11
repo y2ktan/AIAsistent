@@ -1,6 +1,8 @@
 # Native mobile audio routing
 
-The Capacitor iOS and Android clients add an in-call control to switch a handset between its receiver and built-in loudspeaker. The route control is independent from mute and volume. It is available on iPhone and Android phones only, and only while a call is connected; browsers keep the existing mute/unmute control because browser output APIs cannot reliably select a phone receiver.
+The Capacitor iOS and Android clients add an in-call control to switch a handset between its receiver and built-in loudspeaker. The route control is independent from mute and volume. It is available on iPhone and Android phones only, and only while a call is connected.
+
+On browsers exposing both `MediaDevices.selectAudioOutput()` and `HTMLMediaElement.setSinkId()`, an in-call **Choose audio output** control opens the browser's device picker and applies the selected output to the voice playback stream. This is best-effort: devices are browser/OS-dependent, the built-in loudspeaker may not be listed separately, and selecting a device does not guarantee receiver-to-speaker routing. Browsers without both APIs retain the existing mute/unmute control. The picker requires HTTPS, a user gesture, and browser permission.
 
 ## Platform setup
 
@@ -9,6 +11,7 @@ The Capacitor iOS and Android clients add an in-call control to switch a handset
 - iOS uses `AVAudioSession` output overrides. The active WebRTC call must own a compatible voice audio session; the plugin reports route errors rather than claiming success if iOS refuses an override.
 - Both apps request microphone permission for voice calls. The iOS app also requests camera permission for backend video sessions.
 - The route event reports the effective output. When wired or Bluetooth audio is active, the native code releases its built-in route override and leaves output selection to the operating system.
+- Browser output selection is only exposed when both required APIs are detected and is not presented as a reliable handset route toggle.
 
 From `web/`, install dependencies and sync native projects:
 

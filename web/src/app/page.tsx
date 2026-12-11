@@ -28,6 +28,7 @@ import {
 } from "@/hooks/useVoiceAgentRTC";
 import { LiquidPlasmaOrb } from "@/components/LiquidPlasmaOrb";
 import { VoiceSessionRouter } from "@/components/VoiceSessionRouter";
+import { BrowserAudioOutputControl } from "@/components/BrowserAudioOutputControl";
 import { NativeOutputRouteControl } from "@/components/NativeOutputRouteControl";
 
 export default function HomePage() {
@@ -60,6 +61,11 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
     toggleSpeaker,
     toggleCamera,
     getAudioEnergy,
+    browserOutputAvailable,
+    browserOutputDevice,
+    browserOutputError,
+    browserOutputPending,
+    chooseBrowserOutput,
     outputRouteAvailable,
     outputRoute,
     outputRouteError,
@@ -93,10 +99,11 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
   const displayAssistantName = normalizeAssistantName(assistantName);
   const latestTranscripts = transcripts.slice(-3);
   const visibleCitations = filterVisibleCitations(citations);
+  const outputError = outputRouteError || browserOutputError;
 
   return (
     <main className="relative flex min-h-screen flex-col justify-between overflow-hidden bg-[#05070F] text-slate-100">
-      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+      <audio ref={remoteAudioRef} autoPlay playsInline data-voice-output className="hidden" />
 
       {/* Top Glassmorphic Header */}
       <header className="relative z-10 flex items-center justify-between px-6 py-4">
@@ -144,13 +151,13 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
       <section className="relative z-10 flex flex-1 flex-col items-center justify-center px-4 pb-28">
         <LiquidPlasmaOrb state={agentState} getAudioEnergy={getAudioEnergy} />
 
-        {(permissionPrompt || errorMsg || outputRouteError) && (
+        {(permissionPrompt || errorMsg || outputError) && (
           <div
             role="alert"
             className="mt-4 flex max-w-lg items-center gap-2.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 backdrop-blur-xl"
           >
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-            <span>{permissionPrompt || errorMsg || outputRouteError}</span>
+            <span>{permissionPrompt || errorMsg || outputError}</span>
           </div>
         )}
 
@@ -280,13 +287,23 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
           </button>
 
           {connected && (
-            <NativeOutputRouteControl
-              available={outputRouteAvailable}
-              route={outputRoute}
-              error={outputRouteError}
-              pending={outputRoutePending}
-              onToggle={() => void toggleOutputRoute()}
-            />
+            outputRouteAvailable ? (
+              <NativeOutputRouteControl
+                available
+                route={outputRoute}
+                error={outputRouteError}
+                pending={outputRoutePending}
+                onToggle={() => void toggleOutputRoute()}
+              />
+            ) : (
+              <BrowserAudioOutputControl
+                available={browserOutputAvailable}
+                selectedDevice={browserOutputDevice}
+                error={browserOutputError}
+                pending={browserOutputPending}
+                onChoose={() => void chooseBrowserOutput()}
+              />
+            )
           )}
 
           <button

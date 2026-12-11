@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useConversation } from "@elevenlabs/react";
 import { apiFetch } from "@/lib/api-client";
+import { useBrowserAudioOutput } from "@/hooks/useBrowserAudioOutput";
 import { useNativeAudioRoute } from "@/hooks/useNativeAudioRoute";
 import { normalizeAssistantName, type TranscriptItem, type useVoiceAgentRTC } from "./useVoiceAgentRTC";
 
@@ -13,6 +14,7 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
   const [speakerEnabled, setSpeakerEnabled] = useState(true);
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const browserAudioOutput = useBrowserAudioOutput(connected);
   const nativeAudioRoute = useNativeAudioRoute(connected);
   const phase = useRef<"idle" | "token" | "sdk" | "connected" | "ending">("idle");
   const generation = useRef(0);
@@ -251,6 +253,7 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
     micEnabled, speakerEnabled, cameraEnabled: false, transcripts, citations: [],
     activeTool: null, errorMsg, permissionPrompt: null, remoteAudioRef, videoPreviewRef,
     startCall, stopCall, toggleMic, toggleSpeaker, toggleCamera: async () => {}, getAudioEnergy,
+    ...browserAudioOutput,
     ...nativeAudioRoute,
   };
 }

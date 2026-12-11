@@ -302,7 +302,7 @@ In **`/admin` → AI Agent**, cascaded sessions can use the existing OpenAI-comp
 
 ## Native Mobile Audio Routing
 
-Capacitor iOS and Android builds provide an in-call receiver/loudspeaker control on phones; browser behavior remains unchanged. Platform setup, headset behavior, support constraints, and the pending physical-device verification checklist are in [Native mobile audio routing](docs/native-mobile-audio-routing.md).
+Capacitor iOS and Android builds provide an in-call receiver/loudspeaker control on phones. Supported browsers also offer a best-effort audio-output picker during calls; browser device selection cannot guarantee routing to the handset loudspeaker. Platform setup, support constraints, and the pending physical-device verification checklist are in [Native mobile audio routing](docs/native-mobile-audio-routing.md).
 
 ## Issues and Solutions
 

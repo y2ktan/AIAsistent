@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   available: true,
+  native: false,
   listener: null as null | ((result: { route: "receiver" | "speaker" | "external" | "unknown" }) => void),
   addListener: vi.fn(async (_event: string, callback: (result: { route: "receiver" | "speaker" | "external" | "unknown" }) => void) => {
     mocks.listener = callback;
@@ -15,7 +16,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@capacitor/core", () => ({
-  Capacitor: { isPluginAvailable: () => mocks.available },
+  Capacitor: {
+    isNativePlatform: () => mocks.native,
+    isPluginAvailable: () => mocks.available,
+  },
   registerPlugin: () => ({
     addListener: mocks.addListener,
     getOutputRoute: mocks.getOutputRoute,
@@ -51,6 +55,7 @@ describe("native audio route", () => {
     vi.unstubAllGlobals();
     state = null;
     mocks.available = true;
+    mocks.native = false;
     mocks.listener = null;
     mocks.addListener.mockClear();
     mocks.getOutputRoute.mockClear();
