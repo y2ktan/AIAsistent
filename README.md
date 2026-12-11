@@ -300,6 +300,10 @@ In **`/admin` → AI Agent**, cascaded sessions can use the existing OpenAI-comp
 - If the browser rejects reply-audio playback, the call shows a playback error instead of hiding it. Turn the speaker off and on to retry playback.
 - Scribe supports Cantonese, but `eleven_flash_v2_5` does not list Cantonese in its model language list. Leave Cantonese without an ElevenLabs voice or choose a verified compatible model/voice before assigning it.
 
+## Native Mobile Audio Routing
+
+Capacitor iOS and Android builds provide an in-call receiver/loudspeaker control on phones; browser behavior remains unchanged. Platform setup, headset behavior, support constraints, and the pending physical-device verification checklist are in [Native mobile audio routing](docs/native-mobile-audio-routing.md).
+
 ## Issues and Solutions
 
 ### ElevenLabs Hosted Agent (optional)

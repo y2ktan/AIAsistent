@@ -11,6 +11,9 @@
     "postinstall": "patch-package --error-on-fail && node scripts/prepare-elevenlabs.mjs"
   },
   "dependencies": {
+    "@capacitor/android": "^5.7.8",
+    "@capacitor/core": "^5.7.8",
+    "@capacitor/ios": "^5.7.8",
     "@elevenlabs/react": "1.23.1",
     "lucide-react": "^0.475.0",
     "next": "^15.1.7",
@@ -19,6 +22,7 @@
     "three": "^0.173.0"
   },
   "devDependencies": {
+    "@capacitor/cli": "^5.7.8",
     "@tailwindcss/postcss": "^4.0.7",
     "@types/node": "^22.13.4",
     "@types/react": "^19.0.8",

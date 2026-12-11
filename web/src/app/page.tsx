@@ -28,6 +28,7 @@ import {
 } from "@/hooks/useVoiceAgentRTC";
 import { LiquidPlasmaOrb } from "@/components/LiquidPlasmaOrb";
 import { VoiceSessionRouter } from "@/components/VoiceSessionRouter";
+import { NativeOutputRouteControl } from "@/components/NativeOutputRouteControl";
 
 export default function HomePage() {
   return <VoiceSessionRouter>{(voice, hosted) => <VoiceHome voice={voice} hosted={hosted} />}</VoiceSessionRouter>;
@@ -59,6 +60,11 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
     toggleSpeaker,
     toggleCamera,
     getAudioEnergy,
+    outputRouteAvailable,
+    outputRoute,
+    outputRouteError,
+    outputRoutePending,
+    toggleOutputRoute,
   } = voice;
 
   useEffect(() => {
@@ -138,13 +144,13 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
       <section className="relative z-10 flex flex-1 flex-col items-center justify-center px-4 pb-28">
         <LiquidPlasmaOrb state={agentState} getAudioEnergy={getAudioEnergy} />
 
-        {(permissionPrompt || errorMsg) && (
+        {(permissionPrompt || errorMsg || outputRouteError) && (
           <div
             role="alert"
             className="mt-4 flex max-w-lg items-center gap-2.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-200 backdrop-blur-xl"
           >
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
-            <span>{permissionPrompt || errorMsg}</span>
+            <span>{permissionPrompt || errorMsg || outputRouteError}</span>
           </div>
         )}
 
@@ -272,6 +278,16 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
               <VolumeX className="h-4 w-4" />
             )}
           </button>
+
+          {connected && (
+            <NativeOutputRouteControl
+              available={outputRouteAvailable}
+              route={outputRoute}
+              error={outputRouteError}
+              pending={outputRoutePending}
+              onToggle={() => void toggleOutputRoute()}
+            />
+          )}
 
           <button
             onClick={toggleCamera}

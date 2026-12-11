@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api-client";
+import { useNativeAudioRoute } from "@/hooks/useNativeAudioRoute";
 import {
   AdaptiveVAD,
   buildMicrophoneConstraints,
@@ -88,6 +89,7 @@ export function parseRTCEvent(raw: string): RTCEventPayload | null {
 export function useVoiceAgentRTC() {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const nativeAudioRoute = useNativeAudioRoute(connected);
   const [agentState, setAgentState] = useState<AgentState>("idle");
   const [assistantName, setAssistantName] = useState(DEFAULT_ASSISTANT_NAME);
   const [micEnabled, setMicEnabled] = useState(true);
@@ -565,6 +567,36 @@ export function useVoiceAgentRTC() {
   }, []);
 
   useEffect(() => {
+    if (!connected) return;
+    let active = true;
+    async function revalidateSession() {
+      try {
+        const session = await apiFetch<{ user: { isActive: boolean } }>("/api/v1/auth/me", {
+          cache: "no-store",
+        });
+        if (!session.user?.isActive) throw new Error("Inactive session");
+      } catch {
+        if (active) {
+          setErrorMsg("Application access could not be verified. The voice call has ended.");
+          stopCall();
+        }
+      }
+    }
+    const timer = window.setInterval(() => void revalidateSession(), 30_000);
+    const foreground = () => {
+      if (document.visibilityState === "visible") void revalidateSession();
+    };
+    document.addEventListener("visibilitychange", foreground);
+    window.addEventListener("focus", foreground);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", foreground);
+      window.removeEventListener("focus", foreground);
+    };
+  }, [connected, stopCall]);
+
+  useEffect(() => {
     return () => {
       stopCall();
     };
@@ -591,5 +623,6 @@ export function useVoiceAgentRTC() {
     toggleSpeaker,
     toggleCamera,
     getAudioEnergy,
+    ...nativeAudioRoute,
   };
 }
