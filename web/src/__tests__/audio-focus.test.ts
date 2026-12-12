@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { AdaptiveVAD, VAD_SPEECH_HOLD_MS, buildMicrophoneConstraints } from "@/lib/audio-focus";
+import { describe, expect, it, vi } from "vitest";
+import {
+  AdaptiveVAD,
+  VAD_SPEECH_HOLD_MS,
+  buildMicrophoneConstraints,
+  createVoicePlaybackGraph,
+} from "@/lib/audio-focus";
 
 describe("audio focus", () => {
   it("adds voice isolation constraints only when enabled", () => {
@@ -10,6 +15,55 @@ describe("audio focus", () => {
       voiceIsolation: true,
     });
     expect(buildMicrophoneConstraints(false)).not.toHaveProperty("voiceIsolation");
+  });
+
+  it("boosts quiet playback while compressing peaks and releases its output track", () => {
+    const source = { connect: vi.fn(), disconnect: vi.fn() };
+    const compressor = {
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      threshold: { value: 0 },
+      knee: { value: 0 },
+      ratio: { value: 0 },
+      attack: { value: 0 },
+      release: { value: 0 },
+    };
+    const makeupGain = { connect: vi.fn(), disconnect: vi.fn(), gain: { value: 0 } };
+    const outputTrack = { stop: vi.fn() };
+    const outputStream = { getTracks: () => [outputTrack] };
+    const destination = { stream: outputStream };
+    const input = { getTracks: () => [] };
+    const context = {
+      createMediaStreamSource: vi.fn(() => source),
+      createDynamicsCompressor: vi.fn(() => compressor),
+      createGain: vi.fn(() => makeupGain),
+      createMediaStreamDestination: vi.fn(() => destination),
+    };
+
+    const playback = createVoicePlaybackGraph(
+      context as unknown as AudioContext,
+      input as unknown as MediaStream
+    );
+
+    expect(playback.stream).toBe(outputStream);
+    expect(compressor).toMatchObject({
+      threshold: { value: -12 },
+      knee: { value: 12 },
+      ratio: { value: 8 },
+      attack: { value: 0.003 },
+      release: { value: 0.15 },
+    });
+    expect(makeupGain.gain.value).toBe(2);
+    expect(source.connect).toHaveBeenCalledWith(compressor);
+    expect(compressor.connect).toHaveBeenCalledWith(makeupGain);
+    expect(makeupGain.connect).toHaveBeenCalledWith(destination);
+
+    playback.close();
+
+    expect(source.disconnect).toHaveBeenCalledOnce();
+    expect(compressor.disconnect).toHaveBeenCalledOnce();
+    expect(makeupGain.disconnect).toHaveBeenCalledOnce();
+    expect(outputTrack.stop).toHaveBeenCalledOnce();
   });
 
   it("does not treat steady noisy-room ambience as speech", () => {

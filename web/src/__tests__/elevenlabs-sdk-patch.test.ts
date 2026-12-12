@@ -61,6 +61,7 @@ vi.mock("../../node_modules/@elevenlabs/client/dist/platform/VoiceSessionSetup.j
 }));
 import { WebRTCConnection } from "../../node_modules/@elevenlabs/client/dist/utils/WebRTCConnection.js";
 import { WebAudioAdapter } from "../../node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.js";
+import { MediaDeviceOutput } from "../../node_modules/@elevenlabs/client/dist/platform/web/output.js";
 import { webSessionSetup } from "../../node_modules/@elevenlabs/client/dist/platform/web/VoiceSessionSetup.js";
 
 describe("pinned ElevenLabs SDK media-safety patch", () => {
@@ -195,6 +196,92 @@ describe("pinned ElevenLabs SDK media-safety patch", () => {
       expect(contextOptions).toHaveBeenCalledWith({ sampleRate: 16_000 });
     } finally {
       adapter.cleanup();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("boosts hosted playback through a compressor and disconnects the added nodes", async () => {
+    const graphEdges: string[] = [];
+    const makeNode = (name: string) => ({
+      connect: (target: { name: string }) => graphEdges.push(`${name}->${target.name}`),
+      disconnect: vi.fn(),
+      name,
+    });
+    const gainNodes: Array<ReturnType<typeof makeNode> & {
+      gain: { value: number; cancelScheduledValues: ReturnType<typeof vi.fn> };
+    }> = [];
+    const compressor = {
+      ...makeNode("compressor"),
+      threshold: { value: 0 },
+      knee: { value: 0 },
+      ratio: { value: 0 },
+      attack: { value: 0 },
+      release: { value: 0 },
+    };
+    const port = {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      start: vi.fn(),
+      close: vi.fn(),
+      postMessage: vi.fn(),
+    };
+    class Context {
+      sampleRate = 48_000;
+      currentTime = 0;
+      state = "running";
+      audioWorklet = { addModule: vi.fn(async () => {}) };
+      createAnalyser() {
+        return { ...makeNode("analyser"), frequencyBinCount: 1024, getByteFrequencyData: vi.fn() };
+      }
+      createGain() {
+        const node = Object.assign(makeNode(`gain-${gainNodes.length}`), {
+          gain: { value: 1, cancelScheduledValues: vi.fn() },
+        });
+        gainNodes.push(node);
+        return node;
+      }
+      createDynamicsCompressor() { return compressor; }
+      createMediaStreamDestination() {
+        return { ...makeNode("destination"), stream: null };
+      }
+      async resume() {}
+      async close() {}
+    }
+    class Worklet {
+      port = port;
+      connect = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("AudioContext", Context);
+    vi.stubGlobal("AudioWorkletNode", Worklet);
+    vi.stubGlobal("MediaStream", class {});
+    const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    try {
+      const output = await MediaDeviceOutput.create({
+        sampleRate: 48_000,
+        format: "pcm",
+        workletPaths: { audioConcatProcessor: "/audioConcatProcessor.js" },
+      });
+
+      expect(graphEdges).toEqual([
+        "gain-0->compressor",
+        "compressor->gain-1",
+        "gain-1->analyser",
+        "analyser->destination",
+      ]);
+      expect(compressor).toMatchObject({
+        threshold: { value: -12 },
+        knee: { value: 12 },
+        ratio: { value: 8 },
+      });
+      expect(gainNodes[1]?.gain.value).toBe(2);
+      await output.close();
+      expect(compressor.disconnect).toHaveBeenCalledOnce();
+      expect(gainNodes[1]?.disconnect).toHaveBeenCalledOnce();
+    } finally {
+      load.mockRestore();
+      pause.mockRestore();
       vi.unstubAllGlobals();
     }
   });

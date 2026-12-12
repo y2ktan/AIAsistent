@@ -17,6 +17,77 @@ index df5ec5a..7270666 100644
          const platform = detectPlatform();
          await applyDelay(resolveDelay(options.connectionDelay, platform));
          const connection = await createConnection(options);
+diff --git a/node_modules/@elevenlabs/client/dist/platform/web/output.js b/node_modules/@elevenlabs/client/dist/platform/web/output.js
+index a0fff39..58a7f2a 100644
+--- a/node_modules/@elevenlabs/client/dist/platform/web/output.js
++++ b/node_modules/@elevenlabs/client/dist/platform/web/output.js
+@@ -41,6 +41,8 @@ export class MediaDeviceOutput {
+     context;
+     analyser;
+     gain;
++    compressor;
++    makeupGain;
+     worklet;
+     audioElement;
+     static async create({ sampleRate, format, outputDeviceId, workletPaths, libsampleratePath, audioContext, }) {
+@@ -60,6 +62,14 @@ export class MediaDeviceOutput {
+             }
+             const analyser = context.createAnalyser();
+             const gain = context.createGain();
++            const compressor = context.createDynamicsCompressor();
++            const makeupGain = context.createGain();
++            compressor.threshold.value = -12;
++            compressor.knee.value = 12;
++            compressor.ratio.value = 8;
++            compressor.attack.value = 0.003;
++            compressor.release.value = 0.15;
++            makeupGain.gain.value = 2;
+             // Always create an audio element for device switching capability
+             audioElement = new Audio();
+             audioElement.src = "";
+@@ -70,7 +80,9 @@ export class MediaDeviceOutput {
+             // Create media stream destination to route audio to the element
+             const destination = context.createMediaStreamDestination();
+             audioElement.srcObject = destination.stream;
+-            gain.connect(analyser);
++            gain.connect(compressor);
++            compressor.connect(makeupGain);
++            makeupGain.connect(analyser);
+             analyser.connect(destination);
+             const needsResampling = context.sampleRate !== sampleRate;
+             if (needsResampling) {
+@@ -89,7 +101,7 @@ export class MediaDeviceOutput {
+             if (outputDeviceId && audioElement.setSinkId) {
+                 await audioElement.setSinkId(outputDeviceId);
+             }
+-            const newOutput = new MediaDeviceOutput(context, analyser, gain, worklet, audioElement);
++            const newOutput = new MediaDeviceOutput(context, analyser, gain, compressor, makeupGain, worklet, audioElement);
+             return newOutput;
+         }
+         catch (error) {
+@@ -116,10 +128,12 @@ export class MediaDeviceOutput {
+     nextChunkId = 0;
+     interruptTimeout = null;
+     volumeProvider;
+-    constructor(context, analyser, gain, worklet, audioElement) {
++    constructor(context, analyser, gain, compressor, makeupGain, worklet, audioElement) {
+         this.context = context;
+         this.analyser = analyser;
+         this.gain = gain;
++        this.compressor = compressor;
++        this.makeupGain = makeupGain;
+         this.worklet = worklet;
+         this.audioElement = audioElement;
+         this.worklet.port.addEventListener("message", this.handleWorkletMessage);
+@@ -227,6 +241,8 @@ export class MediaDeviceOutput {
+         disconnectAudioNode(this.worklet);
+         releaseAudioElementStream(this.audioElement);
+         disconnectAudioNode(this.gain);
++        disconnectAudioNode(this.compressor);
++        disconnectAudioNode(this.makeupGain);
+         disconnectAudioNode(this.analyser);
+         this.listeners.clear();
+         this.chunkMetadata.clear();
 diff --git a/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.js b/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.js
 index 772aa96..44fe619 100644
 --- a/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.js

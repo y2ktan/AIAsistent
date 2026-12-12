@@ -5,6 +5,11 @@ export interface AudioFocusGraph {
   close: () => void;
 }
 
+export interface VoicePlaybackGraph {
+  stream: MediaStream;
+  close: () => void;
+}
+
 export interface VADDecision {
   event: "start" | "end" | null;
   speaking: boolean;
@@ -23,6 +28,58 @@ export function buildMicrophoneConstraints(audioFocusEnabled: boolean): MediaTra
     (constraints as MediaTrackConstraints & { voiceIsolation: boolean }).voiceIsolation = true;
   }
   return constraints;
+}
+
+export function createVoicePlaybackGraph(context: AudioContext, input: MediaStream): VoicePlaybackGraph {
+  if (typeof context.createMediaStreamDestination !== "function") {
+    return { stream: input, close: () => {} };
+  }
+
+  let source: MediaStreamAudioSourceNode | null = null;
+  let compressor: DynamicsCompressorNode | null = null;
+  let makeupGain: GainNode | null = null;
+  let destination: MediaStreamAudioDestinationNode | null = null;
+  let sourceConnected = false;
+  let compressorConnected = false;
+  let makeupGainConnected = false;
+
+  try {
+    source = context.createMediaStreamSource(input);
+    compressor = context.createDynamicsCompressor();
+    makeupGain = context.createGain();
+    destination = context.createMediaStreamDestination();
+
+    compressor.threshold.value = -12;
+    compressor.knee.value = 12;
+    compressor.ratio.value = 8;
+    compressor.attack.value = 0.003;
+    compressor.release.value = 0.15;
+    makeupGain.gain.value = 2;
+
+    source.connect(compressor);
+    sourceConnected = true;
+    compressor.connect(makeupGain);
+    compressorConnected = true;
+    makeupGain.connect(destination);
+    makeupGainConnected = true;
+
+    return {
+      stream: destination.stream,
+      close: () => {
+        if (sourceConnected) source?.disconnect();
+        if (compressorConnected) compressor?.disconnect();
+        if (makeupGainConnected) makeupGain?.disconnect();
+        destination?.stream.getTracks().forEach((track) => track.stop());
+      },
+    };
+  } catch {
+    if (sourceConnected) source?.disconnect();
+    if (compressorConnected) compressor?.disconnect();
+    if (makeupGainConnected) makeupGain?.disconnect();
+    destination?.stream.getTracks().forEach((track) => track.stop());
+    console.warn("Voice playback enhancement failed; using the original audio stream.");
+    return { stream: input, close: () => {} };
+  }
 }
 
 export function createAudioFocusGraph(

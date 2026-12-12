@@ -8,8 +8,10 @@ import {
   AdaptiveVAD,
   buildMicrophoneConstraints,
   createAudioFocusGraph,
+  createVoicePlaybackGraph,
   setAudioFocusSpeechGate,
   type AudioFocusGraph,
+  type VoicePlaybackGraph,
 } from "@/lib/audio-focus";
 
 export type AgentState = "idle" | "listening" | "retrieving" | "thinking" | "speaking";
@@ -109,6 +111,7 @@ export function useVoiceAgentRTC() {
   const localAudioStreamRef = useRef<MediaStream | null>(null);
   const processedAudioStreamRef = useRef<MediaStream | null>(null);
   const audioFocusGraphRef = useRef<AudioFocusGraph | null>(null);
+  const voicePlaybackGraphRef = useRef<VoicePlaybackGraph | null>(null);
   const localVideoStreamRef = useRef<MediaStream | null>(null);
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -258,6 +261,8 @@ export function useVoiceAgentRTC() {
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
     }
+    voicePlaybackGraphRef.current?.close();
+    voicePlaybackGraphRef.current = null;
     setPlaybackErrorMsg(null);
     if (audioCtxRef.current) {
       void audioCtxRef.current.close();
@@ -376,12 +381,19 @@ export function useVoiceAgentRTC() {
       pc.ontrack = (event) => {
         const [remoteStream] = event.streams;
         if (remoteStream && remoteAudioRef.current) {
-          remoteAudioRef.current.srcObject = remoteStream;
+          voicePlaybackGraphRef.current?.close();
+          const playbackGraph = audioCtxRef.current
+            ? createVoicePlaybackGraph(audioCtxRef.current, remoteStream)
+            : null;
+          voicePlaybackGraphRef.current = playbackGraph;
+          remoteAudioRef.current.srcObject = playbackGraph?.stream || remoteStream;
           remoteAudioRef.current.muted = !spkStateRef.current;
           playRemoteAudio();
 
           if (audioCtxRef.current) {
-            const spkSrc = audioCtxRef.current.createMediaStreamSource(remoteStream);
+            const spkSrc = audioCtxRef.current.createMediaStreamSource(
+              playbackGraph?.stream || remoteStream
+            );
             const spkAnalyser = audioCtxRef.current.createAnalyser();
             spkAnalyser.fftSize = 128;
             spkSrc.connect(spkAnalyser);
