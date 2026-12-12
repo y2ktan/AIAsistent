@@ -5,6 +5,12 @@ import { useConversation } from "@elevenlabs/react";
 import { apiFetch } from "@/lib/api-client";
 import { useBrowserAudioOutput } from "@/hooks/useBrowserAudioOutput";
 import { useNativeAudioRoute } from "@/hooks/useNativeAudioRoute";
+import {
+  EchoGuard,
+  createVoicePlaybackGraph,
+  ensureAudioContextRunning,
+  supportsLoudSpeakerMode,
+} from "@/lib/audio-focus";
 import { normalizeAssistantName, type TranscriptItem, type useVoiceAgentRTC } from "./useVoiceAgentRTC";
 
 export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAgentRTC> {
@@ -14,6 +20,10 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
   const [speakerEnabled, setSpeakerEnabled] = useState(true);
   const [transcripts, setTranscripts] = useState<TranscriptItem[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [loudSpeakerAvailable, setLoudSpeakerAvailable] = useState(false);
+  const [loudSpeaker, setLoudSpeaker] = useState(false);
+  const [loudSpeakerPending, setLoudSpeakerPending] = useState(false);
+  const [echoGuardActive, setEchoGuardActive] = useState(false);
   const browserAudioOutput = useBrowserAudioOutput(connected);
   const nativeAudioRoute = useNativeAudioRoute(connected);
   const phase = useRef<"idle" | "token" | "sdk" | "connected" | "ending">("idle");
@@ -26,6 +36,10 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
   const speakerIntent = useRef(true);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const videoPreviewRef = useRef<HTMLVideoElement | null>(null);
+  const playbackContext = useRef<AudioContext | null>(null);
+  const loudSpeakerPendingRef = useRef(false);
+  const echoGuardRef = useRef(false);
+  const isSpeakingRef = useRef(false);
 
   const upsert = useCallback((item: TranscriptItem, append = false) => {
     setTranscripts((previous) => {
@@ -39,11 +53,24 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
   const responseID = (event: { event_id: number; response_id?: string }) =>
     `assistant:${event.response_id ?? event.event_id}`;
 
-  const conversation = useConversation({ micMuted: !micEnabled, volume: speakerEnabled ? 1 : 0 });
-  const { startSession, endSession, setMuted, setVolume, getInputVolume, getOutputVolume } = conversation;
+  const conversation = useConversation({
+    micMuted: !micEnabled || echoGuardActive,
+    volume: speakerEnabled ? 1 : 0,
+  });
+  const {
+    startSession, endSession, setMuted, setVolume, getInputVolume, getOutputVolume, changeInputDevice,
+  } = conversation;
+  isSpeakingRef.current = conversation.isSpeaking;
+
+  const closePlaybackContext = useCallback(() => {
+    playbackContext.current?.close().catch(() => {});
+    playbackContext.current = null;
+  }, []);
 
   const reset = useCallback(() => {
     phase.current = "idle";
+    closePlaybackContext();
+    echoGuardRef.current = false;
     tokenRequest.current?.abort();
     tokenRequest.current = null;
     if (tokenDeadline.current !== null) window.clearTimeout(tokenDeadline.current);
@@ -53,8 +80,10 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
     if (mounted.current) {
       setConnected(false);
       setConnecting(false);
+      setLoudSpeaker(false);
+      setEchoGuardActive(false);
     }
-  }, []);
+  }, [closePlaybackContext]);
 
   const stopCall = useCallback(() => {
     generation.current++;
@@ -83,6 +112,18 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
     setConnecting(true);
     setErrorMsg(null);
     setTranscripts([]);
+    closePlaybackContext();
+    const AudioCtx = window.AudioContext
+      || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    // Created inside the click handler so mobile browsers allow it to start.
+    if (AudioCtx) {
+      try {
+        playbackContext.current = new AudioCtx();
+        void playbackContext.current.resume().catch(() => {});
+      } catch {
+        playbackContext.current = null;
+      }
+    }
     const timeout = window.setTimeout(() => {
       if (mounted.current && current === generation.current && phase.current === "token") {
         setErrorMsg("Hosted access timed out. Check connectivity and start again.");
@@ -107,6 +148,14 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
         initialVolume: speakerIntent.current ? 1 : 0,
         sessionSignal: controller.signal,
         workletPaths: { rawAudioProcessor: "/elevenlabs/rawAudioProcessor.js" },
+        processPlaybackStream: async (stream) => {
+          const context = playbackContext.current;
+          if (!context || !(await ensureAudioContextRunning(context))) return null;
+          if (playbackContext.current !== context) return null;
+          // The SDK keeps the raw stream on LiveKit's (muted) element.
+          const graph = createVoicePlaybackGraph(context, stream, { keepSourceAlive: false });
+          return graph.stream === stream ? null : { stream: graph.stream, close: graph.close };
+        },
         onPlaybackError: () => {
           if (mounted.current && current === generation.current) {
             setErrorMsg("The browser could not play reply audio. End the call and start again to retry playback.");
@@ -120,7 +169,7 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
           }
           phase.current = "connected";
           tokenRequest.current = null;
-          setMuted(!micIntent.current);
+          setMuted(!micIntent.current || echoGuardRef.current);
           setVolume({ volume: speakerIntent.current ? 1 : 0 });
           setConnected(true);
           setConnecting(false);
@@ -178,7 +227,7 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
       window.clearTimeout(timeout);
       if (tokenDeadline.current === timeout) tokenDeadline.current = null;
     }
-  }, [startSession, endSession, setMuted, setVolume, stopCall, reset, upsert]);
+  }, [startSession, endSession, setMuted, setVolume, stopCall, reset, upsert, closePlaybackContext]);
 
   useEffect(() => {
     if (!connected) return;
@@ -229,13 +278,55 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
       if (tokenDeadline.current !== null) window.clearTimeout(tokenDeadline.current);
       authRequest.current?.abort();
       endSession();
+      closePlaybackContext();
     };
-  }, [endSession]);
+  }, [endSession, closePlaybackContext]);
+
+  useEffect(() => {
+    setLoudSpeakerAvailable(supportsLoudSpeakerMode());
+  }, []);
+
+  // Without echo cancellation the mic would hear the agent, so loud mode is half-duplex.
+  useEffect(() => {
+    if (!connected || !loudSpeaker) return;
+    const guard = new EchoGuard();
+    const timer = window.setInterval(() => {
+      const active = speakerIntent.current
+        && guard.update(isSpeakingRef.current, getOutputVolume(), performance.now());
+      if (active === echoGuardRef.current) return;
+      echoGuardRef.current = active;
+      setEchoGuardActive(active);
+    }, 50);
+    return () => {
+      window.clearInterval(timer);
+      echoGuardRef.current = false;
+      setEchoGuardActive(false);
+    };
+  }, [connected, loudSpeaker, getOutputVolume]);
+
+  const toggleLoudSpeaker = useCallback(async () => {
+    if (phase.current !== "connected" || loudSpeakerPendingRef.current) return;
+    const current = generation.current;
+    const next = !loudSpeaker;
+    loudSpeakerPendingRef.current = true;
+    setLoudSpeakerPending(true);
+    try {
+      await changeInputDevice({ echoCancellation: !next });
+      if (mounted.current && current === generation.current) setLoudSpeaker(next);
+    } catch {
+      if (mounted.current && current === generation.current) {
+        setErrorMsg("Could not switch the speaker mode. The previous microphone mode was restored.");
+      }
+    } finally {
+      loudSpeakerPendingRef.current = false;
+      if (mounted.current) setLoudSpeakerPending(false);
+    }
+  }, [changeInputDevice, loudSpeaker]);
 
   const toggleMic = useCallback(() => {
     micIntent.current = !micIntent.current;
     setMicEnabled(micIntent.current);
-    if (phase.current === "connected") setMuted(!micIntent.current);
+    if (phase.current === "connected") setMuted(!micIntent.current || echoGuardRef.current);
   }, [setMuted]);
   const toggleSpeaker = useCallback(() => {
     speakerIntent.current = !speakerIntent.current;
@@ -253,6 +344,7 @@ export function useHostedVoiceAgent(name: string): ReturnType<typeof useVoiceAge
     micEnabled, speakerEnabled, cameraEnabled: false, transcripts, citations: [],
     activeTool: null, errorMsg, permissionPrompt: null, remoteAudioRef, videoPreviewRef,
     startCall, stopCall, toggleMic, toggleSpeaker, toggleCamera: async () => {}, getAudioEnergy,
+    loudSpeakerAvailable, loudSpeaker, loudSpeakerPending, toggleLoudSpeaker,
     ...browserAudioOutput,
     ...nativeAudioRoute,
   };

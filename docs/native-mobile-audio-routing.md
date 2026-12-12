@@ -34,3 +34,38 @@ For local development, set `CAPACITOR_SERVER_URL=http://localhost:3000`; Android
 | Disconnect each call and confirm the system-selected route returns | Pending | Pending |
 | Start a new call and confirm the app did not persist the previous loudspeaker override | Pending | Pending |
 | End or leave the call while the app is backgrounded, then confirm no route override remains | Pending | Pending |
+
+## Mobile browser loudness (Chrome / Safari)
+
+Reply audio sounds soft on phones even at full volume. This is not a level
+problem in the TTS stream. While the microphone is captured with echo
+cancellation, mobile browsers switch the device into voice-call audio mode:
+
+- **Android Chrome** opens the mic with platform AEC, which sets
+  `MODE_IN_COMMUNICATION` and plays output as `USAGE_VOICE_COMMUNICATION`.
+  That uses the separate (quieter) call volume, not the media volume YouTube
+  uses.
+- **iOS Safari** uses the `PlayAndRecord` / `VideoChat` audio session while
+  capturing, and voice processing lowers the output level.
+
+The web app handles this in two ways:
+
+1. **Playback boost (always on).** Remote speech goes through a +6 dB pre-gain
+   and a fast limiter (`createVoicePlaybackGraph` in `web/src/lib/audio-focus.ts`)
+   before it is played, so peaks stay below 0 dBFS. In hosted ElevenLabs mode
+   the same graph is injected through the patched SDK's `processPlaybackStream`
+   option. Chrome only feeds remote WebRTC audio into Web Audio while the raw
+   stream is playing in a media element, so the raw stream stays attached to a
+   muted element and the boosted stream plays through a separate element.
+2. **Loud speaker toggle (phones only, in-call dock button).** This reopens the
+   microphone with `echoCancellation: false` so the browser can return to media
+   audio. The old capture is released *before* the new one opens, because
+   Chrome leaves communication mode only when no echo-cancelled input remains
+   open. The playback element is rebound so its output stream is recreated with
+   media usage. Without AEC the mic would hear the agent, so this mode is
+   half-duplex: the mic is muted while the agent is audible and for 600 ms
+   afterwards. You cannot interrupt the agent mid-reply in this mode.
+
+The toggle resets to off for each new call. Verify on real devices: on Android,
+check that media volume (not call volume) is shown when you press the volume
+keys with loud speaker on. On iOS, compare loudness with the toggle on and off.

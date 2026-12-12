@@ -1,3 +1,36 @@
+diff --git a/node_modules/@elevenlabs/client/dist/InputController.d.ts b/node_modules/@elevenlabs/client/dist/InputController.d.ts
+index 17f43e4..71799a8 100644
+--- a/node_modules/@elevenlabs/client/dist/InputController.d.ts
++++ b/node_modules/@elevenlabs/client/dist/InputController.d.ts
+@@ -4,6 +4,8 @@ export declare const DEFAULT_INPUT_CHUNK_DURATION_MS = 25;
+ export type InputDeviceConfig = {
+     inputDeviceId?: string;
+     preferHeadphonesForIosDevices?: boolean;
++    /** WebRTC only: reopen the microphone with or without echo cancellation. */
++    echoCancellation?: boolean;
+ };
+ export type InputConfig = InputDeviceConfig & {
+     onError?(message: string, context?: unknown): void;
+diff --git a/node_modules/@elevenlabs/client/dist/VoiceConversation.js b/node_modules/@elevenlabs/client/dist/VoiceConversation.js
+index 54cc9e8..a8daf24 100644
+--- a/node_modules/@elevenlabs/client/dist/VoiceConversation.js
++++ b/node_modules/@elevenlabs/client/dist/VoiceConversation.js
+@@ -120,13 +120,14 @@ export class VoiceConversation extends BaseConversation {
+     getOutputVolume() {
+         return this.output.getVolume();
+     }
+-    async changeInputDevice({ sampleRate, format, preferHeadphonesForIosDevices, inputDeviceId, }) {
++    async changeInputDevice({ sampleRate, format, preferHeadphonesForIosDevices, inputDeviceId, echoCancellation, }) {
+         try {
+             await this.input.setDevice({
+                 inputDeviceId,
+                 sampleRate,
+                 format,
+                 preferHeadphonesForIosDevices,
++                ...(echoCancellation !== undefined ? { echoCancellation } : {}),
+             });
+         }
+         catch (error) {
 diff --git a/node_modules/@elevenlabs/client/dist/platform/web/VoiceSessionSetup.js b/node_modules/@elevenlabs/client/dist/platform/web/VoiceSessionSetup.js
 index df5ec5a..7270666 100644
 --- a/node_modules/@elevenlabs/client/dist/platform/web/VoiceSessionSetup.js
@@ -88,22 +121,80 @@ index a0fff39..58a7f2a 100644
          disconnectAudioNode(this.analyser);
          this.listeners.clear();
          this.chunkMetadata.clear();
+diff --git a/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.d.ts b/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.d.ts
+index 168de9b..87483af 100644
+--- a/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.d.ts
++++ b/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.d.ts
+@@ -15,11 +15,18 @@ export declare class WebAudioAdapter implements WebRTCAudioAdapter {
+     private volume;
+     private inputAudioContext;
+     private audioCaptureContext;
++    processPlaybackStream: ((stream: MediaStream) => Promise<{
++        stream: MediaStream;
++        close: () => void;
++    } | null>) | null;
++    private playbackClosers;
++    private sourceElements;
+     attachRemoteTrack(track: RemoteAudioTrack, outputDeviceId: string | null): Promise<void>;
+     setupInputAnalysis(mediaStreamTrack: MediaStreamTrack): AnalysisResult;
+     setupOutputAnalysis(track: RemoteAudioTrack, format: FormatConfig, onAudioData: (audioData: ArrayBuffer, maxVolume: number) => void, workletPaths?: AudioWorkletConfig["workletPaths"]): Promise<AnalysisResult>;
+     setVolume(volume: number): void;
+     setOutputDevice(deviceId: string): Promise<void>;
++    restartPlayback(): Promise<void>;
+     cleanup(): void;
+ }
+ //# sourceMappingURL=webAudioAdapter.d.ts.map
+\ No newline at end of file
 diff --git a/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.js b/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.js
-index 772aa96..44fe619 100644
+index 772aa96..afbe605 100644
 --- a/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.js
 +++ b/node_modules/@elevenlabs/client/dist/platform/web/webAudioAdapter.js
-@@ -14,7 +14,9 @@ export class WebAudioAdapter {
+@@ -13,8 +13,43 @@ export class WebAudioAdapter {
+     volume = 1;
      inputAudioContext = null;
      audioCaptureContext = null;
++    processPlaybackStream = null;
++    playbackClosers = [];
++    sourceElements = [];
      async attachRemoteTrack(track, outputDeviceId) {
 -        const audioElement = track.attach();
-+        const audioElement = document.createElement("audio");
-+        audioElement.volume = this.volume;
-+        track.attach(audioElement);
++        const sourceElement = document.createElement("audio");
++        sourceElement.volume = this.volume;
++        track.attach(sourceElement);
++        let audioElement = sourceElement;
++        if (this.processPlaybackStream && sourceElement.srcObject instanceof MediaStream) {
++            try {
++                const processed = await this.processPlaybackStream(sourceElement.srcObject);
++                if (processed) {
++                    // Chrome only feeds remote WebRTC audio into Web Audio while the
++                    // stream plays in an element, so LiveKit's element stays attached
++                    // but muted (LiveKit unmutes on re-attach, hence the listener).
++                    const keepMuted = () => {
++                        if (!sourceElement.muted)
++                            sourceElement.muted = true;
++                    };
++                    sourceElement.muted = true;
++                    sourceElement.addEventListener("volumechange", keepMuted);
++                    sourceElement.style.display = "none";
++                    document.body.appendChild(sourceElement);
++                    this.sourceElements.push(sourceElement);
++                    sourceElement.play().catch(() => { });
++                    audioElement = document.createElement("audio");
++                    audioElement.srcObject = processed.stream;
++                    this.playbackClosers.push(() => {
++                        sourceElement.removeEventListener("volumechange", keepMuted);
++                        processed.close();
++                    });
++                }
++            }
++            catch (error) {
++                console.warn("Failed to process playback stream:", error);
++            }
++        }
          audioElement.autoplay = true;
          audioElement.controls = false;
          audioElement.volume = this.volume;
-@@ -32,6 +34,7 @@ export class WebAudioAdapter {
+@@ -32,6 +67,7 @@ export class WebAudioAdapter {
          document.body.appendChild(audioElement);
          // Store reference for volume control and cleanup
          this.audioElements.push(audioElement);
@@ -111,7 +202,7 @@ index 772aa96..44fe619 100644
      }
      setupInputAnalysis(mediaStreamTrack) {
          // Clean up previous input audio context
-@@ -56,7 +59,7 @@ export class WebAudioAdapter {
+@@ -56,7 +92,7 @@ export class WebAudioAdapter {
              this.audioCaptureContext = null;
          }
          // Create audio context for processing
@@ -120,23 +211,74 @@ index 772aa96..44fe619 100644
          this.audioCaptureContext = audioContext;
          // Create analyser for frequency data
          const analyser = audioContext.createAnalyser();
+@@ -104,7 +140,33 @@ export class WebAudioAdapter {
+             }
+         }));
+     }
++    // Output streams take their audio usage (media vs. call) when created, so
++    // rebinding lets playback follow a capture mode change.
++    async restartPlayback() {
++        await Promise.all(this.audioElements.map(async (element) => {
++            const stream = element.srcObject;
++            if (!stream)
++                return;
++            element.srcObject = null;
++            element.srcObject = stream;
++            try {
++                await element.play();
++            }
++            catch (error) {
++                console.warn("Failed to restart playback:", error);
++            }
++        }));
++    }
+     cleanup() {
++        for (const close of this.playbackClosers) {
++            try {
++                close();
++            }
++            catch (error) {
++                console.warn("Error closing playback processor:", error);
++            }
++        }
++        this.playbackClosers = [];
+         // Clean up input audio context
+         if (this.inputAudioContext) {
+             this.inputAudioContext.close().catch(error => {
+@@ -124,6 +186,10 @@ export class WebAudioAdapter {
+             element.remove();
+         }
+         this.audioElements = [];
++        for (const element of this.sourceElements) {
++            element.remove();
++        }
++        this.sourceElements = [];
+     }
+ }
+ //# sourceMappingURL=webAudioAdapter.js.map
+\ No newline at end of file
 diff --git a/node_modules/@elevenlabs/client/dist/utils/BaseConnection.d.ts b/node_modules/@elevenlabs/client/dist/utils/BaseConnection.d.ts
-index 0483621..8e94e52 100644
+index 0483621..3992b73 100644
 --- a/node_modules/@elevenlabs/client/dist/utils/BaseConnection.d.ts
 +++ b/node_modules/@elevenlabs/client/dist/utils/BaseConnection.d.ts
-@@ -19,6 +19,10 @@ export type OnOutgoingMessageCallback = (event: any) => void;
+@@ -19,6 +19,15 @@ export type OnOutgoingMessageCallback = (event: any) => void;
  type KnownTtsModelId = NonNullable<ConversationConfigOverrideTts["model_id"]>;
  type TtsModelId = KnownTtsModelId | (string & {});
  export type BaseSessionConfig = {
 +    initialMicMuted?: boolean;
 +    initialVolume?: number;
 +    onPlaybackError?: () => void;
++    /** WebRTC web only: replace each remote playback stream before it is played. */
++    processPlaybackStream?: (stream: MediaStream) => Promise<{
++        stream: MediaStream;
++        close: () => void;
++    } | null>;
 +    sessionSignal?: AbortSignal;
      origin?: string;
      authorization?: string;
      livekitUrl?: string;
 diff --git a/node_modules/@elevenlabs/client/dist/utils/WebRTCConnection.js b/node_modules/@elevenlabs/client/dist/utils/WebRTCConnection.js
-index 20cc469..ca557c6 100644
+index 20cc469..a3d2948 100644
 --- a/node_modules/@elevenlabs/client/dist/utils/WebRTCConnection.js
 +++ b/node_modules/@elevenlabs/client/dist/utils/WebRTCConnection.js
 @@ -41,6 +41,7 @@ export class WebRTCConnection extends BaseConnection {
@@ -147,10 +289,33 @@ index 20cc469..ca557c6 100644
      audioEventId = 1;
      outputDeviceId = null;
      audioAdapter;
-@@ -183,6 +184,10 @@ export class WebRTCConnection extends BaseConnection {
+@@ -53,6 +54,8 @@ export class WebRTCConnection extends BaseConnection {
+     avatarAudioTrack = null;
+     capturedTrack = null;
+     voice = "agent";
++    echoCancellation = true;
++    inputDeviceId = undefined;
+     avatarVideoTrack = null;
+     avatarVideoTrackListeners = new Set();
+     // InputController state
+@@ -82,6 +85,10 @@ export class WebRTCConnection extends BaseConnection {
+                 config?.preferHeadphonesForIosDevices !== undefined) {
+                 throw new Error("WebRTC input device does not support sampleRate, format, or preferHeadphonesForIosDevices options");
+             }
++            if (config?.echoCancellation !== undefined) {
++                await this.setEchoCancellation(config.echoCancellation);
++                return;
++            }
+             const inputDeviceId = config?.inputDeviceId;
+             if (!inputDeviceId) {
+                 // No device ID specified - this is a no-op for WebRTC
+@@ -183,6 +190,13 @@ export class WebRTCConnection extends BaseConnection {
          this.inputFormat = inputFormat;
          this.outputFormat = outputFormat;
          this.audioAdapter = createAudioAdapter();
++        if (this.audioAdapter && config.processPlaybackStream) {
++            this.audioAdapter.processPlaybackStream = config.processPlaybackStream;
++        }
 +        this._isMuted = config.initialMicMuted === true;
 +        this.audioAdapter?.setVolume(config.initialVolume ?? 1);
 +        this.onPlaybackError = config.onPlaybackError;
@@ -158,7 +323,7 @@ index 20cc469..ca557c6 100644
          this.workletPaths = config.workletPaths;
          this.setupRoomEventListeners();
      }
-@@ -236,12 +241,17 @@ export class WebRTCConnection extends BaseConnection {
+@@ -236,12 +250,17 @@ export class WebRTCConnection extends BaseConnection {
          // default applies unless the caller says otherwise.
          const singlePeerConnection = config.webRtc?.singlePeerConnection;
          const room = new Room(singlePeerConnection === undefined ? undefined : { singlePeerConnection });
@@ -177,7 +342,7 @@ index 20cc469..ca557c6 100644
              // Use configurable LiveKit URL or default if not provided
              const livekitUrl = config.livekitUrl || DEFAULT_LIVEKIT_WS_URL;
              // Enable microphone on SignalConnected (before room.connect resolves).
-@@ -262,9 +272,12 @@ export class WebRTCConnection extends BaseConnection {
+@@ -262,9 +281,12 @@ export class WebRTCConnection extends BaseConnection {
                  });
              // Connect to the LiveKit room
              const iceTransportPolicy = config.webRtc?.iceTransportPolicy;
@@ -193,7 +358,7 @@ index 20cc469..ca557c6 100644
              // Wait for the Connected event to ensure isConnected is true
              await new Promise(resolve => {
                  if (connection.isConnected) {
-@@ -279,7 +292,7 @@ export class WebRTCConnection extends BaseConnection {
+@@ -279,7 +301,7 @@ export class WebRTCConnection extends BaseConnection {
                  }
              });
              // Ensure the microphone was successfully enabled
@@ -202,7 +367,7 @@ index 20cc469..ca557c6 100644
              // Set up input analyser from the local mic track for volume metering
              const micTrack = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track;
              if (micTrack) {
-@@ -302,9 +315,16 @@ export class WebRTCConnection extends BaseConnection {
+@@ -302,9 +324,16 @@ export class WebRTCConnection extends BaseConnection {
              return connection;
          }
          catch (error) {
@@ -220,7 +385,7 @@ index 20cc469..ca557c6 100644
      }
      setupRoomEventListeners() {
          this.room.on(RoomEvent.Connected, () => {
-@@ -355,12 +375,11 @@ export class WebRTCConnection extends BaseConnection {
+@@ -355,12 +384,11 @@ export class WebRTCConnection extends BaseConnection {
                      this.handleMessage(message);
                  }
                  else {
@@ -235,7 +400,7 @@ index 20cc469..ca557c6 100644
              }
          });
          this.room.on(RoomEvent.TrackSubscribed, async (track, _publication, participant) => {
-@@ -435,7 +454,15 @@ export class WebRTCConnection extends BaseConnection {
+@@ -435,7 +463,15 @@ export class WebRTCConnection extends BaseConnection {
      async playRemoteAudio(track) {
          if (!this.audioAdapter)
              return;
@@ -252,7 +417,7 @@ index 20cc469..ca557c6 100644
          await this.syncCapture();
          this.onDebug?.({ type: "audio_element_ready" });
      }
-@@ -463,7 +490,10 @@ export class WebRTCConnection extends BaseConnection {
+@@ -463,7 +499,10 @@ export class WebRTCConnection extends BaseConnection {
          };
      }
      close() {
@@ -264,9 +429,61 @@ index 20cc469..ca557c6 100644
              try {
                  // Explicitly stop all local tracks before disconnecting to ensure microphone is released
                  this.room.localParticipant.audioTrackPublications.forEach(publication => {
-@@ -645,16 +675,23 @@ export class WebRTCConnection extends BaseConnection {
+@@ -642,19 +681,75 @@ export class WebRTCConnection extends BaseConnection {
+             }
+             throw error;
+         }
++        this.inputDeviceId = deviceId;
          this.setupInputAnalyser(audioTrack.mediaStreamTrack);
      }
++    // Mobile browsers keep the device in call-audio mode while any echo-cancelled
++    // capture is open, so the old track is released before the new one is opened.
++    async setEchoCancellation(enabled) {
++        if (!this.isConnected || !this.room.localParticipant) {
++            throw new Error("Cannot change echo cancellation: room not connected or no local participant");
++        }
++        if (enabled === this.echoCancellation)
++            return;
++        const previous = this.echoCancellation;
++        const publishMicrophone = async () => {
++            const audioTrack = await this.createMicrophoneTrack(this.inputDeviceId);
++            try {
++                if (this._isMuted)
++                    await audioTrack.mute();
++                await this.room.localParticipant.publishTrack(audioTrack, {
++                    name: "microphone",
++                    source: Track.Source.Microphone,
++                });
++            }
++            catch (error) {
++                audioTrack.stop();
++                throw error;
++            }
++            this.setupInputAnalyser(audioTrack.mediaStreamTrack);
++        };
++        const current = this.room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track;
++        if (current) {
++            await this.room.localParticipant.unpublishTrack(current, true);
++            current.stop();
++        }
++        this.echoCancellation = enabled;
++        try {
++            await publishMicrophone();
++        }
++        catch (error) {
++            this.echoCancellation = previous;
++            try {
++                await publishMicrophone();
++            }
++            catch (recoveryError) {
++                console.error("Failed to restore microphone after echo cancellation change:", recoveryError);
++            }
++            throw error;
++        }
++        finally {
++            await this.audioAdapter?.restartPlayback?.();
++        }
++    }
      async enableMicrophone(inputDeviceId) {
 -        if (!inputDeviceId) {
 +        if (!inputDeviceId && !this._isMuted && !this.sessionSignal) {
@@ -289,12 +506,14 @@ index 20cc469..ca557c6 100644
          }
          catch (error) {
              // An unpublished track is unknown to the room, so disconnecting would
-@@ -665,7 +702,7 @@ export class WebRTCConnection extends BaseConnection {
+@@ -665,8 +760,8 @@ export class WebRTCConnection extends BaseConnection {
      }
      createMicrophoneTrack(deviceId) {
          return createLocalAudioTrack({
 -            deviceId: { exact: deviceId },
+-            echoCancellation: true,
 +            ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-             echoCancellation: true,
++            echoCancellation: this.echoCancellation,
              noiseSuppression: true,
              autoGainControl: true,
+             channelCount: { ideal: 1 },

@@ -6,6 +6,7 @@ const media = vi.hoisted(() => ({
   order: [] as string[], volume: vi.fn(), cleanup: vi.fn(),
   muted: false, stop: vi.fn(), publish: vi.fn(),
   mute: vi.fn(async () => {}), disconnect: vi.fn(),
+  constraints: [] as Array<Record<string, unknown>>, restart: vi.fn(async () => {}),
   pendingTrack: undefined as Promise<{ mute: () => Promise<void>; stop: () => void }> | undefined,
 }));
 vi.mock("livekit-client", () => {
@@ -39,18 +40,25 @@ vi.mock("livekit-client", () => {
   return {
     Room, RoomEvent: events, Track: { Source: { Microphone: "microphone" }, Kind: {} },
     ConnectionState: { Connected: "connected" }, DisconnectReason: {},
-    createLocalAudioTrack: async () => media.pendingTrack || ({
+    createLocalAudioTrack: async (options: Record<string, unknown>) => {
+      media.constraints.push(options);
+      media.order.push("capture");
+      return media.pendingTrack || ({
       mute: async () => {
         await media.mute();
         media.muted = true;
         media.order.push("mute");
       },
       stop: media.stop,
-    }),
+    });
+    },
   };
 });
 vi.mock("../../node_modules/@elevenlabs/client/dist/WebRTCAudioAdapter.js", () => ({
-  createAudioAdapter: () => ({ setVolume: media.volume, cleanup: media.cleanup }),
+  createAudioAdapter: () => ({
+    setVolume: media.volume, cleanup: media.cleanup, restartPlayback: media.restart,
+    setupInputAnalysis: () => ({ volumeProvider: { getVolume: () => 0, getByteFrequencyData: () => {} } }),
+  }),
 }));
 vi.mock("../../node_modules/@elevenlabs/client/dist/utils/ConnectionFactory.js", () => ({
   createConnection: async () => ({}),
@@ -70,12 +78,30 @@ describe("pinned ElevenLabs SDK media-safety patch", () => {
     media.order = [];
     media.muted = false;
     media.pendingTrack = undefined;
+    media.constraints = [];
+  });
+  it("releases the echo-cancelled mic before reopening it without echo cancellation", async () => {
+    const connection = await WebRTCConnection.create({ conversationToken: "fixture" });
+    const participant = Reflect.get(Reflect.get(connection, "room"), "localParticipant");
+    const oldTrack = { stop: vi.fn(() => media.order.push("stop-old")) };
+    let published: unknown = oldTrack;
+    participant.getTrackPublication = () => (published ? { track: published } : undefined);
+    participant.unpublishTrack = vi.fn(async () => {
+      media.order.push("unpublish");
+      published = undefined;
+    });
+    media.order = [];
+    await connection.input.setDevice({ echoCancellation: false });
+    expect(media.order).toEqual(["unpublish", "stop-old", "capture", "publish"]);
+    expect(media.constraints.at(-1)).toMatchObject({ echoCancellation: false });
+    expect(media.restart).toHaveBeenCalledOnce();
+    connection.close();
   });
   it("mutes before publishing and releases tracks even after disconnection", async () => {
     const connection = await WebRTCConnection.create({
       conversationToken: "fixture", initialMicMuted: true, initialVolume: 0,
     });
-    expect(media.order).toEqual(["mute", "publish"]);
+    expect(media.order).toEqual(["capture", "mute", "publish"]);
     expect(media.publish).toHaveBeenCalledWith(true);
     expect(media.volume).toHaveBeenCalledWith(0);
     connection.close();
@@ -114,6 +140,44 @@ describe("pinned ElevenLabs SDK media-safety patch", () => {
     } finally {
       if (original) Object.defineProperty(navigator, "mediaDevices", original);
       else Reflect.deleteProperty(navigator, "mediaDevices");
+    }
+  });
+  it("plays a processed stream while keeping the raw stream attached and muted", async () => {
+    const OriginalMediaStream = globalThis.MediaStream;
+    class FakeMediaStream {}
+    vi.stubGlobal("MediaStream", FakeMediaStream);
+    const raw = new FakeMediaStream();
+    const boosted = new FakeMediaStream();
+    const close = vi.fn();
+    const adapter = new WebAudioAdapter();
+    adapter.processPlaybackStream = vi.fn(async (stream: unknown) => {
+      expect(stream).toBe(raw);
+      return { stream: boosted as unknown as MediaStream, close };
+    });
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    try {
+      await Reflect.apply(adapter.attachRemoteTrack, adapter, [{
+        attach: (element: HTMLAudioElement) => { Reflect.set(element, "srcObject", raw); },
+      }, null]);
+      const [source, element] = Array.from(document.querySelectorAll("audio"));
+      expect(source.srcObject).toBe(raw);
+      expect(source.muted).toBe(true);
+      source.muted = false;
+      source.dispatchEvent(new Event("volumechange"));
+      expect(source.muted).toBe(true);
+      expect(element.srcObject).toBe(boosted);
+      expect(element.muted).toBe(false);
+      play.mockClear();
+      await adapter.restartPlayback();
+      expect(element.srcObject).toBe(boosted);
+      expect(play).toHaveBeenCalledOnce();
+      adapter.cleanup();
+      expect(close).toHaveBeenCalledOnce();
+      expect(document.querySelectorAll("audio")).toHaveLength(0);
+    } finally {
+      play.mockRestore();
+      vi.unstubAllGlobals();
+      if (OriginalMediaStream) globalThis.MediaStream = OriginalMediaStream;
     }
   });
   it("sets speaker volume before attachment and detects rejected playback", async () => {

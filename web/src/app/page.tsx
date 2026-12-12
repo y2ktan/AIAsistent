@@ -19,6 +19,7 @@ import {
   ChevronUp,
   Cpu,
   AlertTriangle,
+  Megaphone,
 } from "lucide-react";
 import { apiFetch, fetchSession, AuthUser } from "@/lib/api-client";
 import {
@@ -71,6 +72,10 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
     outputRouteError,
     outputRoutePending,
     toggleOutputRoute,
+    loudSpeakerAvailable,
+    loudSpeaker,
+    loudSpeakerPending,
+    toggleLoudSpeaker,
   } = voice;
 
   useEffect(() => {
@@ -304,6 +309,27 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
                 onChoose={() => void chooseBrowserOutput()}
               />
             )
+          )}
+
+          {connected && loudSpeakerAvailable && !outputRouteAvailable && (
+            <button
+              onClick={() => void toggleLoudSpeaker()}
+              disabled={loudSpeakerPending}
+              aria-pressed={loudSpeaker}
+              aria-label={loudSpeaker ? "Disable Loud Speaker" : "Enable Loud Speaker"}
+              title={
+                loudSpeaker
+                  ? "Loud speaker on: media volume, but you cannot interrupt while the assistant talks"
+                  : "Loud speaker: use full media volume (turns off interrupting while the assistant talks)"
+              }
+              className={`flex h-11 w-11 items-center justify-center rounded-full border transition disabled:opacity-40 ${
+                loudSpeaker
+                  ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200"
+                  : "border-slate-600/60 bg-slate-800/80 text-white hover:bg-slate-700"
+              }`}
+            >
+              <Megaphone className="h-4 w-4" />
+            </button>
           )}
 
           <button

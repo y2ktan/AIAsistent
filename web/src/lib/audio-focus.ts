@@ -18,9 +18,14 @@ export interface VADDecision {
   holdThreshold: number;
 }
 
-export function buildMicrophoneConstraints(audioFocusEnabled: boolean): MediaTrackConstraints {
+// Disabling echo cancellation keeps mobile browsers out of voice-call audio
+// (Android MODE_IN_COMMUNICATION), so replies play at media volume.
+export function buildMicrophoneConstraints(
+  audioFocusEnabled: boolean,
+  echoCancellation = true
+): MediaTrackConstraints {
   const constraints: MediaTrackConstraints = {
-    echoCancellation: true,
+    echoCancellation,
     noiseSuppression: true,
     autoGainControl: true,
   };
@@ -30,55 +35,130 @@ export function buildMicrophoneConstraints(audioFocusEnabled: boolean): MediaTra
   return constraints;
 }
 
-export function createVoicePlaybackGraph(context: AudioContext, input: MediaStream): VoicePlaybackGraph {
+export function supportsLoudSpeakerMode(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const uaData = (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData;
+  if (uaData?.mobile) return true;
+  const ua = navigator.userAgent || "";
+  if (/Android|iPhone|iPad|iPod/i.test(ua)) return true;
+  // iPadOS Safari reports a desktop Mac user agent.
+  return /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
+}
+
+export async function ensureAudioContextRunning(context: AudioContext, timeoutMs = 1000): Promise<boolean> {
+  if (context.state === "running") return true;
+  try {
+    await Promise.race([
+      context.resume(),
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  } catch {
+    return false;
+  }
+  return (context.state as AudioContextState) === "running";
+}
+
+// The compressor's automatic makeup gain (~+5.7 dB here) plus the pre-gain
+// lifts quiet speech while the high ratio keeps peaks below 0 dBFS.
+export const PLAYBACK_PRE_GAIN = 2;
+export const PLAYBACK_LIMITER = {
+  threshold: -10,
+  knee: 3,
+  ratio: 20,
+  attack: 0.002,
+  release: 0.1,
+} as const;
+
+// Chrome only pulls remote WebRTC audio into Web Audio while that stream is
+// playing in a media element, so the source is kept attached but muted.
+function keepRemoteStreamFlowing(stream: MediaStream): () => void {
+  if (typeof document === "undefined") return () => {};
+  const element = document.createElement("audio");
+  element.muted = true;
+  element.autoplay = true;
+  element.srcObject = stream;
+  void element.play?.()?.catch?.(() => {});
+  return () => {
+    element.pause?.();
+    element.srcObject = null;
+  };
+}
+
+export function createVoicePlaybackGraph(
+  context: AudioContext,
+  input: MediaStream,
+  { keepSourceAlive = true }: { keepSourceAlive?: boolean } = {}
+): VoicePlaybackGraph {
   if (typeof context.createMediaStreamDestination !== "function") {
     return { stream: input, close: () => {} };
   }
 
   let source: MediaStreamAudioSourceNode | null = null;
-  let compressor: DynamicsCompressorNode | null = null;
-  let makeupGain: GainNode | null = null;
+  let preGain: GainNode | null = null;
+  let limiter: DynamicsCompressorNode | null = null;
   let destination: MediaStreamAudioDestinationNode | null = null;
   let sourceConnected = false;
-  let compressorConnected = false;
-  let makeupGainConnected = false;
+  let preGainConnected = false;
+  let limiterConnected = false;
+  let stopKeepAlive = () => {};
+
+  const release = () => {
+    stopKeepAlive();
+    if (sourceConnected) source?.disconnect();
+    if (preGainConnected) preGain?.disconnect();
+    if (limiterConnected) limiter?.disconnect();
+    destination?.stream.getTracks().forEach((track) => track.stop());
+  };
 
   try {
     source = context.createMediaStreamSource(input);
-    compressor = context.createDynamicsCompressor();
-    makeupGain = context.createGain();
+    preGain = context.createGain();
+    limiter = context.createDynamicsCompressor();
     destination = context.createMediaStreamDestination();
 
-    compressor.threshold.value = -12;
-    compressor.knee.value = 12;
-    compressor.ratio.value = 8;
-    compressor.attack.value = 0.003;
-    compressor.release.value = 0.15;
-    makeupGain.gain.value = 2;
+    preGain.gain.value = PLAYBACK_PRE_GAIN;
+    limiter.threshold.value = PLAYBACK_LIMITER.threshold;
+    limiter.knee.value = PLAYBACK_LIMITER.knee;
+    limiter.ratio.value = PLAYBACK_LIMITER.ratio;
+    limiter.attack.value = PLAYBACK_LIMITER.attack;
+    limiter.release.value = PLAYBACK_LIMITER.release;
 
-    source.connect(compressor);
+    source.connect(preGain);
     sourceConnected = true;
-    compressor.connect(makeupGain);
-    compressorConnected = true;
-    makeupGain.connect(destination);
-    makeupGainConnected = true;
+    preGain.connect(limiter);
+    preGainConnected = true;
+    limiter.connect(destination);
+    limiterConnected = true;
+    if (keepSourceAlive) stopKeepAlive = keepRemoteStreamFlowing(input);
 
-    return {
-      stream: destination.stream,
-      close: () => {
-        if (sourceConnected) source?.disconnect();
-        if (compressorConnected) compressor?.disconnect();
-        if (makeupGainConnected) makeupGain?.disconnect();
-        destination?.stream.getTracks().forEach((track) => track.stop());
-      },
-    };
+    return { stream: destination.stream, close: release };
   } catch {
-    if (sourceConnected) source?.disconnect();
-    if (compressorConnected) compressor?.disconnect();
-    if (makeupGainConnected) makeupGain?.disconnect();
-    destination?.stream.getTracks().forEach((track) => track.stop());
+    release();
     console.warn("Voice playback enhancement failed; using the original audio stream.");
     return { stream: input, close: () => {} };
+  }
+}
+
+export const ECHO_GUARD_HOLD_MS = 600;
+export const ECHO_GUARD_OUTPUT_LEVEL = 0.03;
+
+// Half-duplex guard for capture without echo cancellation: the microphone
+// is held closed while the assistant is audible plus a short tail.
+export class EchoGuard {
+  private audibleUntil = 0;
+
+  constructor(private readonly holdMs = ECHO_GUARD_HOLD_MS) {}
+
+  update(agentSpeaking: boolean, outputLevel: number, nowMs: number): boolean {
+    if (agentSpeaking || outputLevel > ECHO_GUARD_OUTPUT_LEVEL) {
+      this.audibleUntil = nowMs + this.holdMs;
+      return true;
+    }
+    return nowMs < this.audibleUntil;
+  }
+
+  reset() {
+    this.audibleUntil = 0;
   }
 }
 
@@ -217,6 +297,13 @@ export class AdaptiveVAD {
       startThreshold,
       holdThreshold,
     };
+  }
+
+  interrupt(): boolean {
+    const wasSpeaking = this.speaking;
+    this.speaking = false;
+    this.onsetTicks = 0;
+    return wasSpeaking;
   }
 
   private updateNoiseFloor(rms: number) {

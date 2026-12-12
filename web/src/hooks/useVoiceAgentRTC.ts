@@ -6,10 +6,13 @@ import { useBrowserAudioOutput } from "@/hooks/useBrowserAudioOutput";
 import { useNativeAudioRoute } from "@/hooks/useNativeAudioRoute";
 import {
   AdaptiveVAD,
+  EchoGuard,
   buildMicrophoneConstraints,
   createAudioFocusGraph,
   createVoicePlaybackGraph,
+  ensureAudioContextRunning,
   setAudioFocusSpeechGate,
+  supportsLoudSpeakerMode,
   type AudioFocusGraph,
   type VoicePlaybackGraph,
 } from "@/lib/audio-focus";
@@ -89,6 +92,24 @@ export function parseRTCEvent(raw: string): RTCEventPayload | null {
   }
 }
 
+function readAnalyserLevel(analyser: AnalyserNode | null): number {
+  if (!analyser) return 0;
+  const buf = new Uint8Array(analyser.frequencyBinCount);
+  analyser.getByteFrequencyData(buf);
+  let sum = 0;
+  for (let i = 0; i < buf.length; i++) sum += buf[i];
+  return buf.length > 0 ? sum / (buf.length * 255) : 0;
+}
+
+// Re-binding forces the browser to open a new output stream, which picks up
+// the current OS audio mode (media vs. voice call) after a capture change.
+export function restartAudioElementPlayback(audio: HTMLAudioElement | null) {
+  const stream = audio?.srcObject;
+  if (!audio || !stream) return;
+  audio.srcObject = null;
+  audio.srcObject = stream;
+}
+
 export function useVoiceAgentRTC() {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -105,6 +126,9 @@ export function useVoiceAgentRTC() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [playbackErrorMsg, setPlaybackErrorMsg] = useState<string | null>(null);
   const [permissionPrompt, setPermissionPrompt] = useState<string | null>(null);
+  const [loudSpeakerAvailable, setLoudSpeakerAvailable] = useState(false);
+  const [loudSpeaker, setLoudSpeaker] = useState(false);
+  const [loudSpeakerPending, setLoudSpeakerPending] = useState(false);
 
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
@@ -125,6 +149,107 @@ export function useVoiceAgentRTC() {
   const micStateRef = useRef(true);
   const spkStateRef = useRef(true);
   const camStateRef = useRef(false);
+  const audioFocusEnabledRef = useRef(true);
+  const audioSenderRef = useRef<RTCRtpSender | null>(null);
+  const agentStateRef = useRef<AgentState>("idle");
+  const loudSpeakerRef = useRef(false);
+  const loudSpeakerPendingRef = useRef(false);
+  const echoGuardActiveRef = useRef(false);
+
+  // The outbound track is additionally held silent while the echo guard is active.
+  const applyMicTrackState = useCallback(() => {
+    const mic = micStateRef.current;
+    localAudioStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = mic;
+    });
+    const uplink = mic && !echoGuardActiveRef.current;
+    processedAudioStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = uplink;
+    });
+  }, []);
+
+  const releaseMicrophone = useCallback(() => {
+    if (vadIntervalRef.current) {
+      clearInterval(vadIntervalRef.current);
+      vadIntervalRef.current = null;
+    }
+    localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localAudioStreamRef.current = null;
+    processedAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
+    processedAudioStreamRef.current = null;
+    audioFocusGraphRef.current?.close();
+    audioFocusGraphRef.current = null;
+    micAnalyserRef.current = null;
+    echoGuardActiveRef.current = false;
+  }, []);
+
+  const attachMicrophone = useCallback((audioStream: MediaStream): MediaStream => {
+    localAudioStreamRef.current = audioStream;
+    const actx = audioCtxRef.current;
+    if (!actx) {
+      processedAudioStreamRef.current = audioStream;
+      applyMicTrackState();
+      return audioStream;
+    }
+
+    const audioFocusEnabled = audioFocusEnabledRef.current;
+    const graph = createAudioFocusGraph(actx, audioStream, audioFocusEnabled);
+    audioFocusGraphRef.current = graph;
+    processedAudioStreamRef.current = graph.stream;
+
+    let micAnalyser = graph.analyser;
+    if (!micAnalyser) {
+      const micSrc = actx.createMediaStreamSource(audioStream);
+      micAnalyser = actx.createAnalyser();
+      micAnalyser.fftSize = 128;
+      micSrc.connect(micAnalyser);
+    }
+    micAnalyserRef.current = micAnalyser;
+
+    const tdBuf = new Uint8Array(micAnalyser.fftSize);
+    const vad = new AdaptiveVAD(audioFocusEnabled);
+    const echoGuard = new EchoGuard();
+    vadIntervalRef.current = setInterval(() => {
+      const dc = dcRef.current;
+      const dcOpen = !!dc && dc.readyState === "open";
+      const now = performance.now();
+      const guarded =
+        loudSpeakerRef.current &&
+        spkStateRef.current &&
+        echoGuard.update(
+          agentStateRef.current === "speaking",
+          readAnalyserLevel(spkAnalyserRef.current),
+          now
+        );
+      if (guarded !== echoGuardActiveRef.current) {
+        echoGuardActiveRef.current = guarded;
+        applyMicTrackState();
+        if (guarded && vad.interrupt() && dcOpen) {
+          dc.send(JSON.stringify({ type: "vad.speech_end" }));
+        }
+      }
+      if (!dcOpen || !micStateRef.current || guarded) {
+        setAudioFocusSpeechGate(graph, false, actx);
+        return;
+      }
+      micAnalyser.getByteTimeDomainData(tdBuf);
+      let sumSq = 0;
+      for (let i = 0; i < tdBuf.length; i++) {
+        const v = (tdBuf[i] - 128) / 128;
+        sumSq += v * v;
+      }
+      const rms = Math.sqrt(sumSq / tdBuf.length);
+      const decision = vad.update(rms, now);
+      setAudioFocusSpeechGate(graph, decision.speaking, actx);
+      if (decision.event === "start") {
+        dc.send(JSON.stringify({ type: "vad.speech_start" }));
+      } else if (decision.event === "end") {
+        dc.send(JSON.stringify({ type: "vad.speech_end" }));
+      }
+    }, 50);
+    applyMicTrackState();
+    return graph.stream;
+  }, [applyMicTrackState]);
 
   const playRemoteAudio = useCallback(() => {
     const audio = remoteAudioRef.current;
@@ -167,6 +292,7 @@ export function useVoiceAgentRTC() {
     switch (ev.type) {
       case "state":
         if (ev.state) {
+          agentStateRef.current = ev.state;
           setAgentState(ev.state);
           if (ev.state !== "thinking") setActiveTool(null);
           if (ev.state === "thinking" || ev.state === "speaking") setErrorMsg(null);
@@ -237,21 +363,13 @@ export function useVoiceAgentRTC() {
       clearInterval(visionIntervalRef.current);
       visionIntervalRef.current = null;
     }
-    if (vadIntervalRef.current) {
-      clearInterval(vadIntervalRef.current);
-      vadIntervalRef.current = null;
-    }
     dcRef.current?.close();
     dcRef.current = null;
     pcRef.current?.close();
     pcRef.current = null;
+    audioSenderRef.current = null;
 
-    localAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
-    localAudioStreamRef.current = null;
-    processedAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
-    processedAudioStreamRef.current = null;
-    audioFocusGraphRef.current?.close();
-    audioFocusGraphRef.current = null;
+    releaseMicrophone();
     localVideoStreamRef.current?.getTracks().forEach((t) => t.stop());
     localVideoStreamRef.current = null;
 
@@ -273,11 +391,14 @@ export function useVoiceAgentRTC() {
 
     camStateRef.current = false;
     setCameraEnabled(false);
+    loudSpeakerRef.current = false;
+    setLoudSpeaker(false);
+    agentStateRef.current = "idle";
     setConnected(false);
     setConnecting(false);
     setAgentState("idle");
     setActiveTool(null);
-  }, []);
+  }, [releaseMicrophone]);
 
   const startCall = useCallback(async () => {
     setErrorMsg(null);
@@ -301,11 +422,12 @@ export function useVoiceAgentRTC() {
       } catch {
         audioFocusEnabled = true;
       }
+      audioFocusEnabledRef.current = audioFocusEnabled;
 
       let audioStream: MediaStream;
       try {
         audioStream = await navigator.mediaDevices.getUserMedia({
-          audio: buildMicrophoneConstraints(audioFocusEnabled),
+          audio: buildMicrophoneConstraints(audioFocusEnabled, !loudSpeakerRef.current),
         });
       } catch {
         setPermissionPrompt(
@@ -315,56 +437,12 @@ export function useVoiceAgentRTC() {
         return;
       }
 
-      localAudioStreamRef.current = audioStream;
-      audioStream.getAudioTracks().forEach((t) => {
-        t.enabled = micStateRef.current;
-      });
-
       // Setup Web Audio AnalyserNode for reactive FFT energy
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
-        const actx = new AudioCtx();
-        audioCtxRef.current = actx;
-        const graph = createAudioFocusGraph(actx, audioStream, audioFocusEnabled);
-        audioFocusGraphRef.current = graph;
-        processedAudioStreamRef.current = graph.stream;
-
-        let micAnalyser = graph.analyser;
-        if (!micAnalyser) {
-          const micSrc = actx.createMediaStreamSource(audioStream);
-          micAnalyser = actx.createAnalyser();
-          micAnalyser.fftSize = 128;
-          micSrc.connect(micAnalyser);
-        }
-        micAnalyserRef.current = micAnalyser;
-
-        const tdBuf = new Uint8Array(micAnalyser.fftSize);
-        const vad = new AdaptiveVAD(audioFocusEnabled);
-        vadIntervalRef.current = setInterval(() => {
-          const dc = dcRef.current;
-          if (!dc || dc.readyState !== "open" || !micStateRef.current) {
-            setAudioFocusSpeechGate(graph, false, actx);
-            return;
-          }
-          micAnalyser.getByteTimeDomainData(tdBuf);
-          let sumSq = 0;
-          for (let i = 0; i < tdBuf.length; i++) {
-            const v = (tdBuf[i] - 128) / 128;
-            sumSq += v * v;
-          }
-          const rms = Math.sqrt(sumSq / tdBuf.length);
-          const now = performance.now();
-          const decision = vad.update(rms, now);
-          setAudioFocusSpeechGate(graph, decision.speaking, actx);
-          if (decision.event === "start") {
-            dc.send(JSON.stringify({ type: "vad.speech_start" }));
-          } else if (decision.event === "end") {
-            dc.send(JSON.stringify({ type: "vad.speech_end" }));
-          }
-        }, 50);
-      } else {
-        processedAudioStreamRef.current = audioStream;
+        audioCtxRef.current = new AudioCtx();
       }
+      const outboundAudioStream = attachMicrophone(audioStream);
 
       const tokenRes = await apiFetch<{ token: string }>("/api/v1/rtc/token", {
         method: "POST",
@@ -375,30 +453,38 @@ export function useVoiceAgentRTC() {
       });
       pcRef.current = pc;
 
-      const outboundAudioStream = processedAudioStreamRef.current || audioStream;
-      outboundAudioStream.getTracks().forEach((track) => pc.addTrack(track, outboundAudioStream));
+      outboundAudioStream.getTracks().forEach((track) => {
+        audioSenderRef.current = pc.addTrack(track, outboundAudioStream);
+      });
 
-      pc.ontrack = (event) => {
+      pc.ontrack = async (event) => {
         const [remoteStream] = event.streams;
-        if (remoteStream && remoteAudioRef.current) {
-          voicePlaybackGraphRef.current?.close();
-          const playbackGraph = audioCtxRef.current
-            ? createVoicePlaybackGraph(audioCtxRef.current, remoteStream)
+        const audio = remoteAudioRef.current;
+        if (!remoteStream || !audio) return;
+        voicePlaybackGraphRef.current?.close();
+        voicePlaybackGraphRef.current = null;
+        const actx = audioCtxRef.current;
+        // A suspended context would play silence, so fall back to the raw stream.
+        const playbackGraph =
+          actx && (await ensureAudioContextRunning(actx))
+            ? createVoicePlaybackGraph(actx, remoteStream)
             : null;
-          voicePlaybackGraphRef.current = playbackGraph;
-          remoteAudioRef.current.srcObject = playbackGraph?.stream || remoteStream;
-          remoteAudioRef.current.muted = !spkStateRef.current;
-          playRemoteAudio();
+        if (pcRef.current !== pc) {
+          playbackGraph?.close();
+          return;
+        }
+        voicePlaybackGraphRef.current = playbackGraph;
+        const playbackStream = playbackGraph?.stream || remoteStream;
+        audio.srcObject = playbackStream;
+        audio.muted = !spkStateRef.current;
+        playRemoteAudio();
 
-          if (audioCtxRef.current) {
-            const spkSrc = audioCtxRef.current.createMediaStreamSource(
-              playbackGraph?.stream || remoteStream
-            );
-            const spkAnalyser = audioCtxRef.current.createAnalyser();
-            spkAnalyser.fftSize = 128;
-            spkSrc.connect(spkAnalyser);
-            spkAnalyserRef.current = spkAnalyser;
-          }
+        if (actx) {
+          const spkSrc = actx.createMediaStreamSource(playbackStream);
+          const spkAnalyser = actx.createAnalyser();
+          spkAnalyser.fftSize = 128;
+          spkSrc.connect(spkAnalyser);
+          spkAnalyserRef.current = spkAnalyser;
         }
       };
 
@@ -449,6 +535,7 @@ export function useVoiceAgentRTC() {
 
       await pc.setRemoteDescription({ type: "answer", sdp: answerRes.sdp });
       setConnected(true);
+      agentStateRef.current = "listening";
       setAgentState("listening");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to connect call");
@@ -456,20 +543,60 @@ export function useVoiceAgentRTC() {
     } finally {
       setConnecting(false);
     }
-  }, [handleDataChannelMessage, playRemoteAudio, sendMediaToggle, stopCall]);
+  }, [attachMicrophone, handleDataChannelMessage, playRemoteAudio, sendMediaToggle, stopCall]);
 
   const toggleMic = useCallback(() => {
     const next = !micStateRef.current;
     micStateRef.current = next;
     setMicEnabled(next);
-    localAudioStreamRef.current?.getAudioTracks().forEach((t) => {
-      t.enabled = next;
-    });
-    processedAudioStreamRef.current?.getAudioTracks().forEach((t) => {
-      t.enabled = next;
-    });
+    applyMicTrackState();
     sendMediaToggle();
-  }, [sendMediaToggle]);
+  }, [applyMicTrackState, sendMediaToggle]);
+
+  const toggleLoudSpeaker = useCallback(async () => {
+    const pc = pcRef.current;
+    if (!pc || loudSpeakerPendingRef.current) return;
+    const next = !loudSpeakerRef.current;
+    loudSpeakerPendingRef.current = true;
+    setLoudSpeakerPending(true);
+    const acquire = (loud: boolean) =>
+      navigator.mediaDevices.getUserMedia({
+        audio: buildMicrophoneConstraints(audioFocusEnabledRef.current, !loud),
+      });
+    // Release first: Android stays in call mode while any echo-cancelled capture is open.
+    releaseMicrophone();
+    try {
+      let applied = next;
+      let stream: MediaStream;
+      try {
+        stream = await acquire(next);
+      } catch {
+        applied = !next;
+        stream = await acquire(applied);
+      }
+      if (pcRef.current !== pc) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      loudSpeakerRef.current = applied;
+      setLoudSpeaker(applied);
+      const outbound = attachMicrophone(stream);
+      await audioSenderRef.current?.replaceTrack(outbound.getAudioTracks()[0] ?? null);
+      restartAudioElementPlayback(remoteAudioRef.current);
+      playRemoteAudio();
+      if (applied !== next) {
+        setErrorMsg("Could not switch the speaker mode. The previous microphone mode was restored.");
+      }
+    } catch {
+      if (pcRef.current === pc) {
+        setErrorMsg("The microphone could not be restarted. The voice call has ended.");
+        stopCall();
+      }
+    } finally {
+      loudSpeakerPendingRef.current = false;
+      setLoudSpeakerPending(false);
+    }
+  }, [attachMicrophone, playRemoteAudio, releaseMicrophone, stopCall]);
 
   const toggleSpeaker = useCallback(() => {
     const next = !spkStateRef.current;
@@ -552,18 +679,14 @@ export function useVoiceAgentRTC() {
   }, [sendMediaToggle]);
 
   const getAudioEnergy = useCallback(() => {
-    const readLevel = (analyser: AnalyserNode | null) => {
-      if (!analyser) return 0;
-      const buf = new Uint8Array(analyser.frequencyBinCount);
-      analyser.getByteFrequencyData(buf);
-      let sum = 0;
-      for (let i = 0; i < buf.length; i++) sum += buf[i];
-      return buf.length > 0 ? sum / (buf.length * 255) : 0;
-    };
     return {
-      micLevel: micStateRef.current ? readLevel(micAnalyserRef.current) : 0,
-      speakerLevel: spkStateRef.current ? readLevel(spkAnalyserRef.current) : 0,
+      micLevel: micStateRef.current ? readAnalyserLevel(micAnalyserRef.current) : 0,
+      speakerLevel: spkStateRef.current ? readAnalyserLevel(spkAnalyserRef.current) : 0,
     };
+  }, []);
+
+  useEffect(() => {
+    setLoudSpeakerAvailable(supportsLoudSpeakerMode());
   }, []);
 
   useEffect(() => {
@@ -637,6 +760,10 @@ export function useVoiceAgentRTC() {
     toggleSpeaker,
     toggleCamera,
     getAudioEnergy,
+    loudSpeakerAvailable,
+    loudSpeaker,
+    loudSpeakerPending,
+    toggleLoudSpeaker,
     ...browserAudioOutput,
     ...nativeAudioRoute,
   };
