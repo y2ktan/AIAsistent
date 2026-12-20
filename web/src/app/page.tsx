@@ -25,18 +25,19 @@ import { apiFetch, fetchSession, AuthUser } from "@/lib/api-client";
 import {
   filterVisibleCitations,
   normalizeAssistantName,
-  type useVoiceAgentRTC,
+  type VoiceAgentSession,
 } from "@/hooks/useVoiceAgentRTC";
 import { LiquidPlasmaOrb } from "@/components/LiquidPlasmaOrb";
 import { VoiceSessionRouter } from "@/components/VoiceSessionRouter";
 import { BrowserAudioOutputControl } from "@/components/BrowserAudioOutputControl";
 import { NativeOutputRouteControl } from "@/components/NativeOutputRouteControl";
+import { HostedInterruptionControl } from "@/components/HostedInterruptionControl";
 
 export default function HomePage() {
   return <VoiceSessionRouter>{(voice, hosted) => <VoiceHome voice={voice} hosted={hosted} />}</VoiceSessionRouter>;
 }
 
-function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRTC>; hosted: boolean }) {
+function VoiceHome({ voice, hosted }: { voice: VoiceAgentSession; hosted: boolean }) {
   const router = useRouter();
   const [user, setUser] = useState<AuthUser | null>(null);
   const [expandedCitation, setExpandedCitation] = useState<string | null>(null);
@@ -60,6 +61,8 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
     stopCall,
     toggleMic,
     toggleSpeaker,
+    interruptionMuted = false,
+    interruptPlayback,
     toggleCamera,
     getAudioEnergy,
     browserOutputAvailable,
@@ -277,19 +280,29 @@ function VoiceHome({ voice, hosted }: { voice: ReturnType<typeof useVoiceAgentRT
           <button
             onClick={toggleSpeaker}
             disabled={hosted && connecting}
-            aria-label={speakerEnabled ? "Mute Speaker" : "Unmute Speaker"}
+            aria-label={interruptionMuted ? "Restore Reply Audio" : speakerEnabled ? "Mute Speaker" : "Unmute Speaker"}
+            title={interruptionMuted ? "Reply audio is muted locally. Restore reply playback." : undefined}
             className={`flex h-11 w-11 items-center justify-center rounded-full border transition ${
-              speakerEnabled
+              speakerEnabled && !interruptionMuted
                 ? "border-slate-600/60 bg-slate-800/80 text-white hover:bg-slate-700"
                 : "border-amber-500/50 bg-amber-500/20 text-amber-300"
             }`}
           >
-            {speakerEnabled ? (
+            {speakerEnabled && !interruptionMuted ? (
               <Volume2 className="h-4 w-4" />
             ) : (
               <VolumeX className="h-4 w-4" />
             )}
           </button>
+
+          <HostedInterruptionControl
+            hosted={hosted}
+            connected={connected}
+            agentState={agentState}
+            speakerEnabled={speakerEnabled}
+            interruptionMuted={interruptionMuted}
+            onInterrupt={() => interruptPlayback?.()}
+          />
 
           {connected && (
             outputRouteAvailable ? (

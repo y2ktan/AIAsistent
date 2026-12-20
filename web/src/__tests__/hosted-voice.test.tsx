@@ -11,6 +11,13 @@ const mocks = vi.hoisted(() => ({
   end: vi.fn(),
   mute: vi.fn(),
   volume: vi.fn(),
+  changeInput: vi.fn(async () => {}),
+  conversationOptions: undefined as Record<string, unknown> | undefined,
+  inputVolume: 0.4,
+  outputVolume: 0.7,
+  speaking: false,
+  readInputVolume: vi.fn(() => mocks.inputVolume),
+  readOutputVolume: vi.fn(() => mocks.outputVolume),
   backendStart: vi.fn(async () => {}),
   backendStop: vi.fn(),
   backendHook: vi.fn(),
@@ -23,11 +30,15 @@ vi.mock("@elevenlabs/react", () => ({
     mocks.provider();
     return children;
   },
-  useConversation: () => ({
-    startSession: mocks.start, endSession: mocks.end, setMuted: mocks.mute,
-    setVolume: mocks.volume, getInputVolume: () => 0.4, getOutputVolume: () => 0.7,
-    isSpeaking: false,
-  }),
+  useConversation: (options: Record<string, unknown>) => {
+    mocks.conversationOptions = options;
+    return {
+      startSession: mocks.start, endSession: mocks.end, setMuted: mocks.mute,
+      setVolume: mocks.volume, getInputVolume: mocks.readInputVolume,
+      getOutputVolume: mocks.readOutputVolume, changeInputDevice: mocks.changeInput,
+      isSpeaking: mocks.speaking,
+    };
+  },
 }));
 vi.mock("@/hooks/useVoiceAgentRTC", async (original) => ({
   ...await original<typeof import("@/hooks/useVoiceAgentRTC")>(),
@@ -59,6 +70,10 @@ describe("hosted voice lifecycle", () => {
     vi.clearAllMocks();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     mocks.options = undefined;
+    mocks.conversationOptions = undefined;
+    mocks.inputVolume = 0.4;
+    mocks.outputVolume = 0.7;
+    mocks.speaking = false;
     mocks.start.mockImplementation((options: Options) => { mocks.options = options; });
     mocks.api.mockImplementation(async (path: string) =>
       path.endsWith("/auth/me") ? { user: { isActive: true } } : access);
@@ -84,6 +99,7 @@ describe("hosted voice lifecycle", () => {
       initialMicMuted: true, initialVolume: 0,
       workletPaths: { rawAudioProcessor: "/elevenlabs/rawAudioProcessor.js" },
     });
+
     expect(mocks.options).not.toHaveProperty("overrides");
     expect(mocks.options).not.toHaveProperty("clientTools");
     await connect();
@@ -114,6 +130,65 @@ describe("hosted voice lifecycle", () => {
     expect(mocks.api.mock.calls.map(([path]) => path)).toEqual(["/api/v1/elevenlabs/conversation-token"]);
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
+  });
+
+  it("uses a temporary local mute until the provider yields or the user restores playback", async () => {
+    await render();
+    await start();
+    await connect();
+
+    await act(async () => {
+      mocks.options?.onModeChange?.({ mode: "speaking" });
+      voice.interruptPlayback?.();
+    });
+    expect(voice.interruptionMuted).toBe(true);
+    expect(voice.micEnabled).toBe(true);
+    expect(mocks.conversationOptions?.micMuted).toBe(false);
+    expect(mocks.volume).toHaveBeenLastCalledWith({ volume: 0 });
+
+    await act(async () => {});
+    expect(voice.interruptionMuted).toBe(true);
+
+    await act(async () => voice.toggleSpeaker());
+    expect(voice.interruptionMuted).toBe(false);
+    expect(voice.speakerEnabled).toBe(true);
+    expect(mocks.volume).toHaveBeenLastCalledWith({ volume: 1 });
+
+    await act(async () => {
+      voice.interruptPlayback?.();
+      mocks.options?.onModeChange?.({ mode: "listening" });
+    });
+    expect(voice.interruptionMuted).toBe(false);
+    expect(mocks.volume).toHaveBeenLastCalledWith({ volume: 1 });
+
+    await act(async () => voice.toggleSpeaker());
+    expect(voice.speakerEnabled).toBe(false);
+    expect(mocks.volume).toHaveBeenLastCalledWith({ volume: 0 });
+    await act(async () => {
+      mocks.options?.onModeChange?.({ mode: "speaking" });
+      mocks.options?.onModeChange?.({ mode: "listening" });
+    });
+    expect(voice.speakerEnabled).toBe(false);
+    expect(mocks.volume).toHaveBeenLastCalledWith({ volume: 0 });
+  });
+
+  it("releases loudspeaker echo protection only after local output is silent for the quiet tail", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("navigator", { userAgent: "iPhone" });
+    await render();
+    await start();
+    mocks.speaking = true;
+    await connect();
+    expect(voice.loudSpeakerAvailable).toBe(true);
+
+    await act(async () => voice.toggleLoudSpeaker());
+    await act(async () => voice.interruptPlayback?.());
+    expect(mocks.conversationOptions?.micMuted).toBe(true);
+    expect(mocks.conversationOptions?.volume).toBe(0);
+    await act(async () => vi.advanceTimersByTimeAsync(599));
+    expect(mocks.conversationOptions?.micMuted).toBe(true);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(mocks.conversationOptions?.micMuted).toBe(false);
   });
 
   it("cancels token acquisition and ignores its late result", async () => {

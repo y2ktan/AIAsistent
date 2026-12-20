@@ -768,3 +768,8 @@ export function useVoiceAgentRTC() {
     ...nativeAudioRoute,
   };
 }
+
+export type VoiceAgentSession = ReturnType<typeof useVoiceAgentRTC> & {
+  interruptionMuted?: boolean;
+  interruptPlayback?: () => void;
+};

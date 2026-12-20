@@ -3,10 +3,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ConversationProvider } from "@elevenlabs/react";
 import { apiFetch } from "@/lib/api-client";
-import { useVoiceAgentRTC } from "@/hooks/useVoiceAgentRTC";
+import { useVoiceAgentRTC, type VoiceAgentSession } from "@/hooks/useVoiceAgentRTC";
 import { useHostedVoiceAgent } from "@/hooks/useHostedVoiceAgent";
 
-type VoiceSession = ReturnType<typeof useVoiceAgentRTC>;
+type VoiceSession = VoiceAgentSession;
 interface Config {
   mode: "cascaded" | "realtime" | "elevenlabs_agent";
   assistantName: string;

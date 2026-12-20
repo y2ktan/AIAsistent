@@ -64,7 +64,7 @@ The web app handles this in two ways:
    open. The playback element is rebound so its output stream is recreated with
    media usage. Without AEC the mic would hear the agent, so this mode is
    half-duplex: the mic is muted while the agent is audible and for 600 ms
-   afterwards. You cannot interrupt the agent mid-reply in this mode.
+   afterwards. Backend WebRTC calls cannot be interrupted by speaking in this mode. During a hosted ElevenLabs call, **Silence Reply Locally to Speak** mutes reply playback on the device; it does not cancel provider generation. The microphone opens after output is silent and the 600 ms echo-guard tail has elapsed. If the hosted provider does not yield, use the speaker control to restore reply audio.
 
 The toggle resets to off for each new call. Verify on real devices: on Android,
 check that media volume (not call volume) is shown when you press the volume
