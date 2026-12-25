@@ -32,6 +32,7 @@ type mockAllStore struct {
 	sessions        map[string]*auth.Session
 	signalingTokens map[string]*auth.SignalingToken
 	agentCfg        *AgentConfigRecord
+	assistantAvatar *AssistantAvatarRecord
 	voiceLangs      *agent.VoiceLanguageSettings
 	mcpServers      map[string]*MCPServerRecord
 	hostedUploads   map[string]*HostedDocumentUploadRecord
@@ -460,6 +461,28 @@ func (m *mockAllStore) UpsertAgentConfig(_ context.Context, rec *AgentConfigReco
 	cp := *rec
 	cp.WakeAliases = append([]string{}, rec.WakeAliases...)
 	m.agentCfg = &cp
+	return nil
+}
+
+func (m *mockAllStore) GetAssistantAvatar(_ context.Context) (*AssistantAvatarRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.assistantAvatar == nil {
+		return nil, ErrNotFound
+	}
+	record := *m.assistantAvatar
+	record.ImageData = append([]byte(nil), m.assistantAvatar.ImageData...)
+	return &record, nil
+}
+
+func (m *mockAllStore) UpsertAssistantAvatar(_ context.Context, imageData []byte, mimeType, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.assistantAvatar = &AssistantAvatarRecord{
+		ImageData: append([]byte(nil), imageData...),
+		MIMEType:  mimeType,
+		UpdatedAt: time.Now(),
+	}
 	return nil
 }
 

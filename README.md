@@ -191,26 +191,24 @@ Set `WEB_ORIGIN` and (if used) `HOSTED_MCP_PROXY_BASE_URL` to `https://voice.exa
 
 ### 5. Pull and start the private images
 
-For an existing VPS, first make sure you have a current PostgreSQL backup. After the `Publish container images` workflow succeeds for the release tag, edit `~/aegis-deploy/.env` and change only `IMAGE_TAG` to that exact tag. Do not proceed with the update unless both server and web images were published successfully.
-
 Create a GitHub **personal access token (classic)** for the deployment account with only **`read:packages` access** and ensure that account has read access to both private packages. Authenticate on the VPS without putting the token in shell history:
 
 ```bash
-cd ~/aegis-deploy
-nano .env
 read -rsp "GitHub token: " GHCR_TOKEN
 printf '\n'
 printf '%s' "$GHCR_TOKEN" \
   | sudo docker login ghcr.io --username YOUR_GITHUB_USERNAME --password-stdin
 unset GHCR_TOKEN
+cd ~/aegis-deploy
 sudo docker compose config --images
-sudo docker compose pull &&
-  sudo docker compose up -d --remove-orphans &&
-  sudo docker compose ps &&
-  sudo docker compose logs --tail=100 server web
+sudo docker compose pull
+sudo docker logout ghcr.io
+sudo docker compose up -d --remove-orphans
+sudo docker compose ps
+sudo docker compose logs --tail=100 server web
 ```
 
-Run the Compose commands from `~/aegis-deploy`, where both `docker-compose.yml` and `.env` are located. If Compose reports `no configuration file provided`, change to that directory or pass `-f /path/to/docker-compose.yml`. `docker compose config --images` should show the server and web images with the selected published tag, not `:local`. The `&&` chain stops the rollout if pulling fails; keep the existing containers running, check the tag and Actions publish workflow, and retry only after both images are available. Confirm `server` and `web` are healthy and the site loads over HTTPS. After a successful update, `sudo docker logout ghcr.io` is optional; log in again before the next private image pull. The app containers continue to run as their Dockerfile-defined non-root users.
+Run the Compose commands from `~/aegis-deploy`, where both `docker-compose.yml` and `.env` are located. If Compose reports `no configuration file provided`, change to that directory or pass `-f /path/to/docker-compose.yml`. `docker compose config --images` should show the server and web images with the selected published tag, not `:local`. `docker logout` removes the saved registry login; repeat the read-only login before pulling future private versions. Confirm `server` and `web` are healthy, the initial server startup applied its bundled database migrations, the site loads over HTTPS, and the admin bootstrap completes. The app containers continue to run as their Dockerfile-defined non-root users.
 
 ### 6. Stage and verify a canary upgrade
 
@@ -245,8 +243,6 @@ Replace `CANARY_DIRECTORY` with the full canary directory path printed by the sc
 PDF extraction supports up to 100 pages, a 10-minute processing timeout, and 10 MiB of extracted text. Scanned PDFs use local Tesseract OCR.
 
 For a failed PDF, open **`/admin` → RAG Knowledge**, review the sanitized extraction error, and choose **Replace PDF** on that row. The corrected PDF is processed locally and its source bytes are not retained; invalid replacements leave the failed record unchanged. After it reaches `ready`, hosted synchronization follows the saved application RAG policy.
-
-**Embedding setup and retry:** Local RAG indexing needs an OpenAI-compatible embedding endpoint, model, and provider API key. Configure these in **`/admin` → AI Agent** using **Embedding Base URL**, **Embedding Model**, and **Provider API Key**; these controls remain available in hosted mode while local speech settings stay hidden. The provider key is write-only, and leaving it blank keeps the saved key. Save with **Save Encrypted Config** without switching conversation modes. In **RAG Knowledge**, failed documents with retained extracted text offer **Retry indexing** after the embedding settings are corrected. Older failed records without retained text show re-upload guidance; PDFs can use **Replace PDF**, while other sources must be uploaded again.
 
 ## Local Ollama Setup
 
@@ -300,11 +296,6 @@ In **`/admin` → AI Agent**, cascaded sessions can use the existing OpenAI-comp
 - If the browser rejects reply-audio playback, the call shows a playback error instead of hiding it. Turn the speaker off and on to retry playback.
 - Scribe supports Cantonese, but `eleven_flash_v2_5` does not list Cantonese in its model language list. Leave Cantonese without an ElevenLabs voice or choose a verified compatible model/voice before assigning it.
 
-## Native Mobile Audio Routing
-
-Capacitor iOS and Android builds provide an in-call receiver/loudspeaker control on phones. Supported browsers also offer a best-effort audio-output picker during calls; browser device selection cannot guarantee routing to the handset loudspeaker. Platform setup, support constraints, and the pending physical-device verification checklist are in [Native mobile audio routing](docs/native-mobile-audio-routing.md).
-
-## Issues and Solutions
 
 ### ElevenLabs Hosted Agent (optional)
 
@@ -320,12 +311,6 @@ Hosted MCP integrations default to **disabled**, including after migration `0000
 Provider-executed tools can send conversation-derived data externally, cause side effects, and incur charges; they do not start the local conversational tool loop. When application skill synchronization is enabled, enabled skills' `allowed-tools` references must exist in the validated hosted inventory. Prompt/Knowledge Base synchronization preserves dashboard workflows and unrelated tools. Application-managed MCP resources use a persisted creation intent and non-secret `request_meta` ownership marker (which may reach the upstream service); after ambiguous creation, retry recovers only a unique verified marker/configuration match and never blindly creates another resource. Review sanitized sync status and use **Retry hosted sync / cleanup** (`POST /api/v1/admin/mcp-servers/{id}/sync`). Failed or incomplete revocation retains a disabled ownership record until remote cleanup is verified. Unverifiable recovery may require administrator assistance. Disable and clean up managed integrations before changing the provider key or agent ID.
 
 Hosted mode is initially **audio with optional application RAG and skills**: it has no runtime application skill/MCP bridge, camera input, or local citation panels. It does not run the backend's runtime language selection, but application-configured ElevenLabs voices and localized greetings are synchronized to existing dashboard language presets. The dashboard remains authoritative for supported languages, LLM, TTS model, turn-taking, and retention. Enabled Agent Skills are declarative prompt instructions, not callable tools. With application RAG synchronization enabled, `ready` documents in the app's admin workspace sync additively to the hosted Knowledge Base, preserving dashboard-managed documents. Uploads and reindexing trigger sync automatically. Deletion removes a tracked hosted copy even when application RAG sync is disabled, when credentials and ownership evidence exist. Local pgvector readiness is independent of hosted sync failures.
-
-**Manual import is separate from outbound synchronization:** In `/admin` → **RAG Knowledge**, hosted mode lists only Knowledge Base documents attached to the configured agent. Select the documents to import; each is copied into local RAG and indexed with the configured embedding endpoint, model, and provider credential. Configure those embedding settings in `/admin` → **AI Agent** first; they remain available in hosted mode. Imports are snapshots, not a live mirror: explicitly re-importing refreshes the same local record from the current hosted content. Imported copies are excluded from outbound application sync, and deleting a local imported copy removes only its local document and chunks—it does not delete or detach the hosted source. Failed imports and indexing errors are shown per document; retry indexing when extracted text was retained, or re-import the source to retrieve its content again.
-
-**Original-file downloads:** In the same hosted Knowledge Base list, use **Download original** for a `file` entry to save its source file. ElevenLabs does not provide an original binary for `text` or `url` entries, so those rows report that the original file is unavailable.
-
-**Direct hosted uploads:** Use **Upload directly to ElevenLabs** in `/admin` → **RAG Knowledge** to upload PDF, DOCX, Markdown, or TXT files up to 20 MB to the configured agent. This sends the original bytes to ElevenLabs for hosted RAG and creates no local document, chunks, or embeddings; it works independently of **Synchronize application RAG documents**. Direct uploads remain attached when that local-sync toggle is disabled. The UI shows upload, attachment, and indexing status and retries against the saved provider document ID. If the provider create result is uncertain and no ID was received, reconcile the Knowledge Base in ElevenLabs before uploading again to avoid duplicates.
 
 **Independent synchronization:** The admin API fields are `elevenLabsRagSyncEnabled` and `elevenLabsAgentSkillsSyncEnabled`. Omitted fields preserve saved values; explicit `false` disables that domain. Disabling RAG on a hosted save detaches only tracked application attachments, verifies dashboard attachment preservation, deletes and verifies each tracked Knowledge Base entry, then clears its local hosted state to `not_synced`. Local documents and chunks remain intact. With no tracked entries, disabling requires no Knowledge Base operation. Disabling skills rebuilds and verifies the base-only application prompt; it does not preserve a dashboard prompt in the application-owned prompt field, but leaves unrelated dashboard configuration untouched. Subsequent disabled-domain document or skill mutations stay local.
 

@@ -194,6 +194,34 @@ func (s *PGAdminStore) GetAgentConfig(ctx context.Context) (*AgentConfigRecord, 
 	return r, nil
 }
 
+func (s *PGAdminStore) GetAssistantAvatar(ctx context.Context) (*AssistantAvatarRecord, error) {
+	record := &AssistantAvatarRecord{}
+	err := s.pool.QueryRow(ctx, `
+		SELECT image_data, mime_type, updated_at
+		FROM assistant_avatars WHERE id = 1
+	`).Scan(&record.ImageData, &record.MIMEType, &record.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
+func (s *PGAdminStore) UpsertAssistantAvatar(ctx context.Context, imageData []byte, mimeType, uploadedBy string) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO assistant_avatars (id, image_data, mime_type, uploaded_by, updated_at)
+		VALUES (1, $1, $2, NULLIF($3, '')::uuid, NOW())
+		ON CONFLICT (id) DO UPDATE SET
+			image_data = EXCLUDED.image_data,
+			mime_type = EXCLUDED.mime_type,
+			uploaded_by = EXCLUDED.uploaded_by,
+			updated_at = NOW()
+	`, imageData, mimeType, uploadedBy)
+	return err
+}
+
 func (s *PGAdminStore) UpsertAgentConfig(ctx context.Context, rec *AgentConfigRecord) error {
 	assistantName := rec.AssistantName
 	if assistantName == "" {

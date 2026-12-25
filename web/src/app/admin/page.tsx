@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, FormEvent, DragEvent } from "react";
 import Link from "next/link";
+import Image from "next/image";
 import { useRouter } from "next/navigation";
 import {
   Users,
@@ -293,6 +294,10 @@ export default function AdminPage() {
   const [wakeAliasesInput, setWakeAliasesInput] = useState("");
   const [newApiKey, setNewApiKey] = useState("");
   const [newElevenLabsApiKey, setNewElevenLabsApiKey] = useState("");
+  const [assistantAvatarFile, setAssistantAvatarFile] = useState<File | null>(null);
+  const [assistantAvatarPreview, setAssistantAvatarPreview] = useState("");
+  const [assistantAvatarSrc, setAssistantAvatarSrc] = useState("/api/v1/assistant-avatar");
+  const [uploadingAssistantAvatar, setUploadingAssistantAvatar] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
   const [ttsVoiceDiscovery, setTTSVoiceDiscovery] = useState<TTSVoiceDiscovery>({
     voices: [],
@@ -335,6 +340,16 @@ export default function AdminPage() {
 
   // Audit state
   const [logs, setLogs] = useState<AuditLog[]>([]);
+
+  useEffect(() => {
+    if (!assistantAvatarFile) {
+      setAssistantAvatarPreview("");
+      return;
+    }
+    const preview = URL.createObjectURL(assistantAvatarFile);
+    setAssistantAvatarPreview(preview);
+    return () => URL.revokeObjectURL(preview);
+  }, [assistantAvatarFile]);
 
   useEffect(() => {
     fetchSession().then((res) => {
@@ -986,6 +1001,35 @@ export default function AdminPage() {
       }
     } catch (err) {
       setNotice({ type: "err", text: err instanceof Error ? err.message : "Save failed" });
+    }
+  }
+
+  async function uploadAssistantAvatar() {
+    if (!assistantAvatarFile || uploadingAssistantAvatar) return;
+    setNotice(null);
+    if (assistantAvatarFile.size > 5 * 1024 * 1024) {
+      setNotice({ type: "err", text: "Avatar images must be 5 MB or smaller." });
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", assistantAvatarFile);
+    setUploadingAssistantAvatar(true);
+    try {
+      await apiFetch("/api/v1/admin/assistant-avatar", {
+        method: "PUT",
+        body: formData,
+      });
+      setAssistantAvatarFile(null);
+      setAssistantAvatarSrc(`/api/v1/assistant-avatar?updated=${Date.now()}`);
+      setNotice({ type: "ok", text: "Assistant avatar updated for all users." });
+    } catch (err) {
+      setNotice({
+        type: "err",
+        text: err instanceof Error ? err.message : "Could not upload the assistant avatar.",
+      });
+    } finally {
+      setUploadingAssistantAvatar(false);
     }
   }
 
@@ -1861,6 +1905,49 @@ export default function AdminPage() {
                     ? "Synchronizes the hosted agent persona label; backend wake-name gating does not apply."
                     : "Primary wake name required at the start of voice turns (English or Chinese, e.g. Aegis, Jarvis, 小智)."}
                 </p>
+              </div>
+              <div className="col-span-full rounded-xl border border-slate-800 bg-slate-950/40 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-300">
+                  Assistant Avatar
+                </h3>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Choose a front-facing JPEG or PNG portrait. The mouth animates with assistant speech; this image is shared with all users.
+                  Maximum file size: 5 MB.
+                </p>
+                <div className="mt-4 flex flex-wrap items-center gap-4">
+                  <div className="relative h-24 w-24 shrink-0 overflow-hidden rounded-full border border-white/15">
+                    <Image
+                      src={assistantAvatarPreview || assistantAvatarSrc}
+                      alt="Assistant avatar preview"
+                      fill
+                      unoptimized
+                      className="object-cover"
+                      onError={(event) => {
+                        event.currentTarget.src = "/assistant-avatar.jpg";
+                      }}
+                    />
+                  </div>
+                  <div className="flex flex-col items-start gap-2">
+                    <label htmlFor="assistant-avatar-file" className="text-xs text-slate-300">
+                      Replace portrait
+                    </label>
+                    <input
+                      id="assistant-avatar-file"
+                      type="file"
+                      accept="image/jpeg,image/png,.jpg,.jpeg,.png"
+                      onChange={(event) => setAssistantAvatarFile(event.currentTarget.files?.[0] || null)}
+                      className="max-w-full text-xs text-slate-400 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-800 file:px-3 file:py-2 file:text-xs file:text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void uploadAssistantAvatar()}
+                      disabled={!assistantAvatarFile || uploadingAssistantAvatar}
+                      className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {uploadingAssistantAvatar ? "Uploading..." : "Upload avatar"}
+                    </button>
+                  </div>
+                </div>
               </div>
               <div>
                 <label

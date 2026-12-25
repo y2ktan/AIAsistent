@@ -307,6 +307,27 @@ describe("admin form autofill settings", () => {
     expect(bearerToken?.getAttribute("autocomplete")).toBe("new-password");
   });
 
+  it("offers JPEG and PNG assistant avatar uploads in AI Agent settings", async () => {
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => root.render(createElement(AdminPage)));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    const agentTab = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("AI Agent")
+    );
+    await act(async () => agentTab?.click());
+
+    const avatarInput = container.querySelector<HTMLInputElement>("#assistant-avatar-file");
+    expect(avatarInput?.accept).toContain("image/jpeg");
+    expect(avatarInput?.accept).toContain("image/png");
+    expect(container.textContent).toContain("Assistant Avatar");
+    expect(Array.from(container.querySelectorAll("button")).some((button) =>
+      button.textContent?.trim() === "Upload avatar"
+    )).toBe(true);
+  });
+
   it("explains disabled per-document sync policy", async () => {
     mcpMocks.agentConfig = {
       mode: "elevenlabs_agent",

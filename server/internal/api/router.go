@@ -113,6 +113,12 @@ func (s *Server) Router() http.Handler {
 
 	mux.Handle("GET /api/v1/admin/agent-config", admin(s.HandleGetAgentConfig))
 	mux.Handle("PUT /api/v1/admin/agent-config", admin(s.HandleUpdateAgentConfig))
+	mux.Handle("GET /api/v1/assistant-avatar",
+		s.authSvc.RequireAuth(http.HandlerFunc(s.HandleGetAssistantAvatar)),
+	)
+	mux.Handle("PUT /api/v1/admin/assistant-avatar",
+		auth.RateLimitMiddleware(uploadLimiter, auth.ClientIP)(admin(s.HandleUploadAssistantAvatar)),
+	)
 	mux.Handle("POST /api/v1/admin/agent-config/sync", admin(s.HandleSyncHostedAgent))
 	mux.Handle("POST /api/v1/admin/agent-config/test", admin(s.HandleTestAgentConfig))
 	mux.Handle("GET /api/v1/admin/tts-voices", admin(s.HandleDiscoverTTSVoices))

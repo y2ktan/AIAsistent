@@ -27,7 +27,7 @@ import {
   normalizeAssistantName,
   type VoiceAgentSession,
 } from "@/hooks/useVoiceAgentRTC";
-import { LiquidPlasmaOrb } from "@/components/LiquidPlasmaOrb";
+import { AssistantAvatar } from "@/components/AssistantAvatar";
 import { VoiceSessionRouter } from "@/components/VoiceSessionRouter";
 import { BrowserAudioOutputControl } from "@/components/BrowserAudioOutputControl";
 import { NativeOutputRouteControl } from "@/components/NativeOutputRouteControl";
@@ -155,9 +155,9 @@ function VoiceHome({ voice, hosted }: { voice: VoiceAgentSession; hosted: boolea
         </div>
       </header>
 
-      {/* Center Stage: Liquid Plasma Orb + Kinetic Captions + Citations */}
+      {/* Center Stage: Expressive Assistant Avatar + Kinetic Captions + Citations */}
       <section className="relative z-10 flex flex-1 flex-col items-center justify-center px-4 pb-28">
-        <LiquidPlasmaOrb state={agentState} getAudioEnergy={getAudioEnergy} />
+        <AssistantAvatar state={agentState} getAudioEnergy={getAudioEnergy} />
 
         {(permissionPrompt || errorMsg || outputError) && (
           <div

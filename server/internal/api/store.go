@@ -51,6 +51,12 @@ type AgentConfigRecord struct {
 	UpdatedAt                   time.Time `json:"updatedAt"`
 }
 
+type AssistantAvatarRecord struct {
+	ImageData []byte
+	MIMEType  string
+	UpdatedAt time.Time
+}
+
 type MCPServerRecord struct {
 	ID                      string        `json:"id"`
 	Name                    string        `json:"name"`
@@ -109,6 +115,8 @@ type AdminStore interface {
 	UpdateUser(ctx context.Context, userID, role string, isActive bool) (*auth.User, error)
 	GetAgentConfig(ctx context.Context) (*AgentConfigRecord, error)
 	UpsertAgentConfig(ctx context.Context, rec *AgentConfigRecord) error
+	GetAssistantAvatar(ctx context.Context) (*AssistantAvatarRecord, error)
+	UpsertAssistantAvatar(ctx context.Context, imageData []byte, mimeType string, uploadedBy string) error
 	GetVoiceLanguages(ctx context.Context) (agent.VoiceLanguageSettings, bool, error)
 	ReplaceVoiceLanguages(ctx context.Context, cfg agent.VoiceLanguageSettings) error
 	ListMCPServers(ctx context.Context) ([]MCPServerRecord, error)
