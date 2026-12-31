@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api-client";
 import { useBrowserAudioOutput } from "@/hooks/useBrowserAudioOutput";
+import { useBrowserAudioInput } from "@/hooks/useBrowserAudioInput";
 import { useNativeAudioRoute } from "@/hooks/useNativeAudioRoute";
 import {
   AdaptiveVAD,
@@ -110,10 +111,20 @@ export function restartAudioElementPlayback(audio: HTMLAudioElement | null) {
   audio.srcObject = stream;
 }
 
+function buildSelectedMicrophoneConstraints(
+  audioFocusEnabled: boolean,
+  echoCancellation: boolean,
+  deviceId: string | null
+): MediaTrackConstraints {
+  const constraints = buildMicrophoneConstraints(audioFocusEnabled, echoCancellation);
+  return deviceId ? { ...constraints, deviceId: { exact: deviceId } } : constraints;
+}
+
 export function useVoiceAgentRTC() {
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const browserAudioOutput = useBrowserAudioOutput(connected);
+  const browserAudioInput = useBrowserAudioInput();
   const nativeAudioRoute = useNativeAudioRoute(connected);
   const [agentState, setAgentState] = useState<AgentState>("idle");
   const [assistantName, setAssistantName] = useState(DEFAULT_ASSISTANT_NAME);
@@ -427,12 +438,16 @@ export function useVoiceAgentRTC() {
       let audioStream: MediaStream;
       try {
         audioStream = await navigator.mediaDevices.getUserMedia({
-          audio: buildMicrophoneConstraints(audioFocusEnabled, !loudSpeakerRef.current),
+          audio: buildSelectedMicrophoneConstraints(
+            audioFocusEnabled,
+            !loudSpeakerRef.current,
+            browserAudioInput.browserInputDeviceId
+          ),
         });
       } catch {
-        setPermissionPrompt(
-          "Microphone permission was denied. Please allow microphone access in your browser site settings and try again."
-        );
+        setPermissionPrompt(browserAudioInput.browserInputDeviceId
+          ? "The selected microphone is unavailable. Choose another microphone and try again."
+          : "Microphone permission was denied. Please allow microphone access in your browser site settings and try again.");
         setConnecting(false);
         return;
       }
@@ -543,7 +558,10 @@ export function useVoiceAgentRTC() {
     } finally {
       setConnecting(false);
     }
-  }, [attachMicrophone, handleDataChannelMessage, playRemoteAudio, sendMediaToggle, stopCall]);
+  }, [
+    attachMicrophone, handleDataChannelMessage, playRemoteAudio, sendMediaToggle, stopCall,
+    browserAudioInput.browserInputDeviceId,
+  ]);
 
   const toggleMic = useCallback(() => {
     const next = !micStateRef.current;
@@ -561,7 +579,11 @@ export function useVoiceAgentRTC() {
     setLoudSpeakerPending(true);
     const acquire = (loud: boolean) =>
       navigator.mediaDevices.getUserMedia({
-        audio: buildMicrophoneConstraints(audioFocusEnabledRef.current, !loud),
+        audio: buildSelectedMicrophoneConstraints(
+          audioFocusEnabledRef.current,
+          !loud,
+          browserAudioInput.browserInputDeviceId
+        ),
       });
     // Release first: Android stays in call mode while any echo-cancelled capture is open.
     releaseMicrophone();
@@ -596,7 +618,7 @@ export function useVoiceAgentRTC() {
       loudSpeakerPendingRef.current = false;
       setLoudSpeakerPending(false);
     }
-  }, [attachMicrophone, playRemoteAudio, releaseMicrophone, stopCall]);
+  }, [attachMicrophone, playRemoteAudio, releaseMicrophone, stopCall, browserAudioInput.browserInputDeviceId]);
 
   const toggleSpeaker = useCallback(() => {
     const next = !spkStateRef.current;
@@ -765,6 +787,7 @@ export function useVoiceAgentRTC() {
     loudSpeakerPending,
     toggleLoudSpeaker,
     ...browserAudioOutput,
+    ...browserAudioInput,
     ...nativeAudioRoute,
   };
 }

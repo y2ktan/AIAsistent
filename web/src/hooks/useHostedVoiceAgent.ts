@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useConversation } from "@elevenlabs/react";
 import { apiFetch } from "@/lib/api-client";
 import { useBrowserAudioOutput } from "@/hooks/useBrowserAudioOutput";
+import { useBrowserAudioInput } from "@/hooks/useBrowserAudioInput";
 import { useNativeAudioRoute } from "@/hooks/useNativeAudioRoute";
 import {
   EchoGuard,
@@ -30,6 +31,7 @@ export function useHostedVoiceAgent(name: string): VoiceAgentSession {
   const [loudSpeakerPending, setLoudSpeakerPending] = useState(false);
   const [echoGuardActive, setEchoGuardActive] = useState(false);
   const browserAudioOutput = useBrowserAudioOutput(connected);
+  const browserAudioInput = useBrowserAudioInput();
   const nativeAudioRoute = useNativeAudioRoute(connected);
   const phase = useRef<"idle" | "token" | "sdk" | "connected" | "ending">("idle");
   const generation = useRef(0);
@@ -177,6 +179,7 @@ export function useHostedVoiceAgent(name: string): VoiceAgentSession {
       startSession({
         conversationToken: access.conversationToken,
         connectionType: "webrtc",
+        inputDeviceId: browserAudioInput.browserInputDeviceId ?? undefined,
         initialMicMuted: !micIntent.current,
         initialVolume: speakerIntent.current ? 1 : 0,
         sessionSignal: controller.signal,
@@ -266,6 +269,7 @@ export function useHostedVoiceAgent(name: string): VoiceAgentSession {
   }, [
     startSession, endSession, setMuted, setVolume, stopCall, reset, upsert,
     closePlaybackContext, setTemporaryPlaybackMute,
+    browserAudioInput.browserInputDeviceId,
   ]);
 
   useEffect(() => {
@@ -399,6 +403,7 @@ export function useHostedVoiceAgent(name: string): VoiceAgentSession {
     interruptionMuted, interruptPlayback,
     loudSpeakerAvailable, loudSpeaker, loudSpeakerPending, toggleLoudSpeaker,
     ...browserAudioOutput,
+    ...browserAudioInput,
     ...nativeAudioRoute,
   };
 }

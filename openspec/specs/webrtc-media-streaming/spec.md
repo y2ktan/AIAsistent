@@ -21,6 +21,10 @@ The system SHALL negotiate encrypted real-time media carrying inbound microphone
 - **WHEN** an authenticated user starts hosted voice with valid provider-issued access
 - **THEN** the browser establishes an encrypted audio connection with the hosted provider without creating a backend media peer
 
+#### Scenario: Selected microphone supplies session audio
+- **WHEN** a user selects a non-default browser microphone and starts a cascaded, realtime, or hosted voice session
+- **THEN** the selected device supplies microphone audio for that session and remains selected for later sessions until the user changes it or restores the system default
+
 ### Requirement: Backend media-policy applicability
 The existing camera-track controls, Audio Focus filtering graph, name-verified interruption, 2.5-second VAD hold, and ordered backend control/transcript data channel SHALL apply to `cascaded` and `realtime` media sessions only. Hosted sessions SHALL provide audio controls and transcript updates through their provider connection without claiming those backend media policies.
 

@@ -84,8 +84,16 @@ describe("hosted voice lifecycle", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    localStorage.clear();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("starts hosted sessions with the remembered microphone device", async () => {
+    localStorage.setItem("voice.inputDeviceId", "ugreen-mic");
+    await render();
+    await start();
+    expect(mocks.options).toMatchObject({ inputDeviceId: "ugreen-mic" });
   });
 
   it("keeps pre-call mute independent and merges streamed/final/corrected responses", async () => {

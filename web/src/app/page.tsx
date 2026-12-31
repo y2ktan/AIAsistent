@@ -30,6 +30,7 @@ import {
 import { LiquidPlasmaOrb } from "@/components/LiquidPlasmaOrb";
 import { VoiceSessionRouter } from "@/components/VoiceSessionRouter";
 import { BrowserAudioOutputControl } from "@/components/BrowserAudioOutputControl";
+import { BrowserAudioInputControl } from "@/components/BrowserAudioInputControl";
 import { NativeOutputRouteControl } from "@/components/NativeOutputRouteControl";
 import { HostedInterruptionControl } from "@/components/HostedInterruptionControl";
 
@@ -70,6 +71,13 @@ function VoiceHome({ voice, hosted }: { voice: VoiceAgentSession; hosted: boolea
     browserOutputError,
     browserOutputPending,
     chooseBrowserOutput,
+    browserInputAvailable,
+    browserInputDevices,
+    browserInputDeviceId,
+    browserInputError,
+    browserInputPending,
+    chooseBrowserInput,
+    setBrowserInputDevice,
     outputRouteAvailable,
     outputRoute,
     outputRouteError,
@@ -107,7 +115,7 @@ function VoiceHome({ voice, hosted }: { voice: VoiceAgentSession; hosted: boolea
   const displayAssistantName = normalizeAssistantName(assistantName);
   const latestTranscripts = transcripts.slice(-3);
   const visibleCitations = filterVisibleCitations(citations);
-  const outputError = outputRouteError || browserOutputError;
+  const outputError = outputRouteError || browserOutputError || browserInputError;
 
   return (
     <main className="relative flex min-h-screen flex-col justify-between overflow-hidden bg-[#05070F] text-slate-100">
@@ -251,6 +259,16 @@ function VoiceHome({ voice, hosted }: { voice: VoiceAgentSession; hosted: boolea
       {/* Floating Glassmorphic Media Dock */}
       <div className="fixed bottom-6 left-1/2 z-20 -translate-x-1/2">
         <div className="flex items-center gap-3 rounded-full border border-slate-700/50 bg-slate-900/70 px-5 py-3 shadow-2xl backdrop-blur-2xl">
+          <BrowserAudioInputControl
+            available={browserInputAvailable}
+            devices={browserInputDevices}
+            selectedDeviceId={browserInputDeviceId}
+            error={browserInputError}
+            pending={browserInputPending}
+            disabled={connected || connecting}
+            onChoose={() => void chooseBrowserInput()}
+            onSelect={setBrowserInputDevice}
+          />
           <button
             onClick={connected || connecting ? stopCall : startCall}
             disabled={!hosted && connecting}
